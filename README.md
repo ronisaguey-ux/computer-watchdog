@@ -46,6 +46,25 @@ a swap file that was already full. The box was dead and nothing recorded why.
    power-cycle. `kernel.sysrq=1` also enables the Alt+SysRq+B (and R-E-I-S-U-B)
    escape hatch from the physical keyboard.
 
+## Heartbeat
+
+The sender and the watcher are two halves of one alarm:
+
+* **Sender** (the box that must stay alive): every 5 minutes it writes a JSON
+  payload to the watcher over SSH - load, free memory, swap, failed units,
+  kernel, boot id. Every network call is bounded, so a dead network cannot hang
+  the box it is trying to report on.
+* **Watcher** (the machine that must notice): every 2 minutes it checks the
+  newest payload. Older than 15 minutes (3 missed beats) and it sends the owner
+  a Telegram message and wakes the local opencode agent with a playbook:
+  ping, ssh, collect uptime / loadavg / free -m / journalctl -p err, reboot if
+  it can, then report. It re-alerts at most every 30 minutes and sends one
+  "restored" message when beats come back.
+
+Deliberate downtime: create `~/.heartbeat/<name>.disabled` on the watcher and it
+stays silent until you remove that file. A laptop that is legitimately powered
+off should not page anyone.
+
 ## Install
 
 ```bash

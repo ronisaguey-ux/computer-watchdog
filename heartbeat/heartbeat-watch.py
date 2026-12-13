@@ -127,6 +127,10 @@ def alert_silent(age_min: int, payload: dict) -> None:
 def main() -> int:
     STATE.mkdir(parents=True, exist_ok=True)
     now = int(time.time())
+    if (WATCH / f"{NAME}.disabled").exists():
+        # Deliberate downtime: the owner is taking the box offline, stay quiet.
+        log("disabled flag present - skipping")
+        return 0
     beat, payload = newest_heartbeat()
     state = read_state()
 
