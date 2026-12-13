@@ -26,7 +26,7 @@ a swap file that was already full. The box was dead and nothing recorded why.
    pet it for 20 seconds, the chip resets the machine. This is the layer that
    fixes the "cursor moves, nothing else works" case, because a wedged PID 1 is
    the usual reason a desktop stops responding to everything.
-2. **Panic on a stuck task (`hung_task_panic=1`, 120 s timeout).** A process
+2. **Panic on a stuck task (`hung_task_panic=1`, 300 s timeout).** A process
    blocked in uninterruptible I/O for two minutes means the storage is gone.
    The kernel panics and, with `kernel.panic=10`, reboots 10 seconds later.
    Soft lockups and oopses do the same.
@@ -76,6 +76,30 @@ sudo ./hardening/harden-freeze.sh   # kernel + watchdog + ssh
 
 `harden-freeze.sh` is idempotent and logs to `/var/log/freeze-hardening.log`.
 Re-run it on any kernel upgrade, because the watchdog module choice is per-kernel.
+
+## One command: `dickcheese`
+
+For a planned maintenance run (138 pending packages, a kernel that only lands on
+boot, a fleet of agents that must not survive the reboot half-configured):
+
+```bash
+sudo install -m755 ./dickcheese /usr/local/bin/dickcheese
+sudo dickcheese              # pause -> rescue-push -> harden -> upgrade -> reboot
+sudo dickcheese --no-reboot  # same, minus the reboot
+sudo dickcheese --dry-run    # print every step, change nothing
+```
+
+It pauses every user unit except the desktop and its own infrastructure, saves
+the enabled list, pushes any unpushed branch to a `rescue/dickcheese-<stamp>-*`
+branch (falling back to a local bundle when the push is refused), disarms the
+heartbeat watcher so a long upgrade does not page anyone, arms
+`dickcheese-boot.service`, then upgrades and reboots. The boot hook verifies the
+kernel, Chrome, dpkg and the watchdog, waits for the user manager, resumes the
+fleet from the saved list, rearms the watcher, and sends the evidence to the
+owner on Telegram plus a wake to Gideon to double-check it.
+
+Logs: `/var/log/dickcheese.log`, `/var/log/dickcheese-boot.log`,
+`/var/log/freeze-hardening.log`. State: `/var/lib/dickcheese/`.
 
 ## Verify
 
