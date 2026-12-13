@@ -27,6 +27,7 @@ STATE = Path(os.path.expanduser(os.environ.get("HEARTBEAT_WATCH_STATE",
                                               "~/.local/state/heartbeat-watch")))
 NAME = os.environ.get("HEARTBEAT_NAME", "hp-envy")
 GRACE = int(os.environ.get("HEARTBEAT_GRACE", "900"))        # 15 min = 3 missed beats
+INTERVAL = int(os.environ.get("HEARTBEAT_INTERVAL", "120"))   # how often this watcher runs
 REPEAT = int(os.environ.get("HEARTBEAT_REPEAT", "1800"))     # re-alert every 30 min
 TELE = os.path.expanduser(os.environ.get("HEARTBEAT_TELE", "~/.local/bin/tele-report"))
 TELE_AGENT = os.environ.get("HEARTBEAT_TELE_AGENT", "")      # e.g. gideon -> tele-send-gideon
@@ -55,16 +56,21 @@ def write_state(state: dict) -> None:
 
 
 def newest_heartbeat() -> tuple[int | None, dict]:
-    """Return (timestamp, payload) of the newest heartbeat file, or (None, {})."""
+    """Return (arrival time, payload) of the newest heartbeat file, or (None, {}).
+
+    The clock that matters is this machine's: the mtime is when this watcher
+    received the beat, so a skew between the two boxes can neither hide a dead
+    box nor invent one.
+    """
     best_ts, best = None, {}
     for path in sorted(WATCH.glob(f"{NAME}*.json")):
         try:
             data = json.loads(path.read_text())
+            stamp = int(path.stat().st_mtime)
         except (OSError, ValueError):
             continue
-        ts = int(data.get("ts") or path.stat().st_mtime)
-        if best_ts is None or ts > best_ts:
-            best_ts, best = ts, data
+        if best_ts is None or stamp > best_ts:
+            best_ts, best = stamp, data
     return best_ts, best
 
 
@@ -135,6 +141,16 @@ def main() -> int:
         return 0
     beat, payload = newest_heartbeat()
     state = read_state()
+
+    # This watcher being off (or suspended) is not the monitored box dying.
+    # One cycle of silence from the watcher's own timer must not page anyone.
+    last_check = int(state.get("last_check") or 0)
+    state["last_check"] = now
+    if last_check and now - last_check > 3 * INTERVAL + GRACE:
+        log(f"watcher was down {now - last_check}s - re-arming without alarm")
+        write_state(state)
+        return 0
+    write_state(state)
 
     if beat is None:
         # Nothing has ever arrived. Only complain if the watcher has been armed long enough.

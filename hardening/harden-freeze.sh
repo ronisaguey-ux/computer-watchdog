@@ -50,13 +50,19 @@ fi
 # --- 2. hardware watchdog ---------------------------------------------------
 # iTCO_wdt is the Intel chipset timer; softdog is a pure-software fallback.
 rmmod softdog 2>/dev/null
-modprobe iTCO_wdt 2>/dev/null || modprobe iTCO_wdt force=1 2>/dev/null
-sleep 1
-if [ -e /dev/watchdog ]; then
-  MOD=$(lsmod | awk '/^iTCO_wdt/{print "iTCO_wdt"; exit}')
-  [ -z "$MOD" ] && MOD=softdog
+# Try the real chipset timer first (iTCO on Intel, hpwdt on HP firmware), and
+# fall back to softdog - a software timer that still resets a wedged box.
+for m in iTCO_wdt hpwdt; do
+  [ -e /dev/watchdog ] && break
+  modprobe "$m" 2>/dev/null || modprobe "$m" force=1 2>/dev/null
+  sleep 1
+done
+if [ -e /dev/watchdog ] && lsmod | grep -q '^iTCO_wdt'; then
+  MOD=iTCO_wdt
+elif [ -e /dev/watchdog ] && lsmod | grep -q '^hpwdt'; then
+  MOD=hpwdt
 else
-  modprobe softdog
+  [ -e /dev/watchdog ] || modprobe softdog 2>/dev/null
   MOD=softdog
 fi
 echo "$MOD" > /etc/modules-load.d/watchdog.conf
@@ -107,7 +113,7 @@ kernel.panic = 10
 kernel.panic_on_oops = 1
 kernel.panic_on_warn = 0
 kernel.hung_task_panic = 1
-kernel.hung_task_timeout_secs = 120
+kernel.hung_task_timeout_secs = 300
 kernel.hung_task_check_count = 4194304
 kernel.softlockup_panic = 1
 kernel.nmi_watchdog = 1
@@ -124,6 +130,7 @@ sysctl --system >/dev/null 2>&1 || sysctl -p /etc/sysctl.d/99-freeze-recovery.co
 install -d -m 755 /etc/systemd/system/user.slice.d
 printf '[Slice]\nManagedOOMMemoryPressure=kill\nManagedOOMMemoryPressureLimit=90%%\n' \
   > /etc/systemd/system/user.slice.d/oomd.conf
+DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq systemd-oomd >/dev/null 2>&1
 systemctl enable --now systemd-oomd >/dev/null 2>&1
 
 # --- 9. protect the things you need to fix the box --------------------------
@@ -132,6 +139,9 @@ protect() {   # protect <unit> <oom-score>
   install -d -m 755 "$dir"
   printf '[Service]\nOOMScoreAdjust=%s\n' "$score" > "$dir/oom-protect.conf"
 }
+# ssh.service is the real unit on Ubuntu; sshd.service is its alias, and an
+# OOM drop-in belongs on the name systemd actually loads.
+protect ssh.service -900
 protect sshd.service -900
 protect systemd-journald.service -800
 protect systemd-oomd.service -1000
