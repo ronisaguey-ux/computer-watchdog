@@ -155,6 +155,17 @@ order after the calm window. There is no kill path in the file on purpose.
 Linux with systemd: Ubuntu, Debian, Fedora, Arch. `iTCO_wdt` is Intel; on AMD
 use `sp5100_tco`, and any machine can fall back to `softdog`.
 
+## Our stack
+
+Built inside our own agent stack and recommended alongside it:
+
+- [memory-condom](https://github.com/ronisaguey-ux/memory-condom) — append-only agent memory rendered into AGENTS.md, artifacts for the long text.
+- [wake-condom](https://github.com/ronisaguey-ux/wake-condom) — delivers a wake into a pinned agent session, budget-checked and quiet-hours aware.
+- [commit-condom](https://github.com/ronisaguey-ux/commit-condom) — the pre-push gate these commits go through: file and line caps, conventional subjects, secret scan.
+
+This project still runs standalone, but outside that stack you re-wire delivery, model fallback
+and the commit gate yourself.
+
 ## License
 
 MIT.
