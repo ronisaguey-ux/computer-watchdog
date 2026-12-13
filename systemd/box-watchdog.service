@@ -1,0 +1,21 @@
+[Unit]
+Description=Box guard: hold RAM and CPU under their ceilings by pausing processes, never killing them
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/bin/box-watchdog.py
+Restart=always
+RestartSec=10
+Environment=RAM_PCT=90
+Environment=CPU_PCT=95
+Environment=POLL_SECONDS=5
+Environment=RESUME_MARGIN=5
+Environment=RESUME_AFTER=30
+Environment=MAX_PAUSE=25
+Environment=ALERT_RAM_PCT=80
+Environment=ALERT_CPU_PCT=96
+Environment=ALERT_COOLDOWN=3600
+
+[Install]
+WantedBy=default.target

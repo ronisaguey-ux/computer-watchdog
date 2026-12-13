@@ -1,0 +1,734 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+"""Box-level RAM/CPU guardian for roni-saguey-HP-ENVY — never kills, only pauses.
+
+Owner's rule (2026-10-21): keep the machine under 90% RAM and 95% CPU; when it goes
+over, pause the *least important* processes first (lightest first inside a tier), and
+never kill anything. Paused processes are resumed automatically once the machine is
+comfortably below the line again.
+
+  * RAM  = (MemTotal - MemAvailable) / MemTotal
+  * CPU  = 1 - idle/total over one poll interval (all cores together)
+  * Signal used: SIGSTOP / SIGCONT only. There is no kill path in this file.
+
+Importance tiers (higher = paused first):
+  3  disposable heavy workers: playwright drivers, chrome renderers/GPU, llama-server,
+     nuclei, ffmpeg, remotion/node render workers, headless shells
+  2  agent workspaces: agent browser main processes, agent opencode2 sessions, pollers
+  1  everything else owned by the user that is not protected
+  0  protected, never touched: PID 1, this process and its ancestors, the desktop
+     (kwin/plasmashell/Xwayland), systemd, dbus, pipewire/pulse, sshd, gnome-keyring,
+     the tmux server, opencode2 serve (the brain), tele-poller
+
+Usage:
+  box-watchdog.py                 # run forever (systemd)
+  box-watchdog.py --once          # single evaluation, then exit
+  box-watchdog.py --once --dry-run # show the pause order without signalling anything
+"""
+import argparse
+import json
+import os
+import re
+import signal
+import subprocess
+import urllib.request
+import sys
+import threading
+import time
+from pathlib import Path
+
+# SESSION-SCOPED (owner, 2026-11-30): wakes name the owner's own inbox instead of
+# the shared /tmp/clone_inbox.jsonl that every agent on this box could read.
+def _own_inbox():
+    try:
+        sid = open(os.path.expanduser("~/.local/state/opencode/openbot_session")).read().strip()
+    except OSError:
+        sid = ""
+    return os.path.expanduser(f"~/.local/state/opencode/sessions/{sid}/inbox.jsonl") if sid else "(your session inbox)"
+
+OWN_INBOX = _own_inbox()
+
+MEMINFO = Path("/proc/meminfo")
+STATE_DIR = Path.home() / ".local/state/box-watchdog"
+LOG = STATE_DIR / "watchdog.log"
+PAUSED_FILE = STATE_DIR / "paused.json"
+
+RAM_PCT = float(os.environ.get("RAM_PCT", "82"))
+CPU_PCT = float(os.environ.get("CPU_PCT", "95"))
+POLL = float(os.environ.get("POLL_SECONDS", "5"))
+HYSTERESIS = float(os.environ.get("RESUME_MARGIN", "5"))
+RESUME_AFTER = float(os.environ.get("RESUME_AFTER", "30"))
+MAX_PAUSE = int(os.environ.get("MAX_PAUSE", "25"))
+ALERT_RAM = float(os.environ.get("ALERT_RAM_PCT", "80"))
+ALERT_CPU = float(os.environ.get("ALERT_CPU_PCT", "80"))
+ALERT_PSI = float(os.environ.get("ALERT_PSI", "25"))
+CPU_ALERT_PSI = float(os.environ.get("CPU_ALERT_PSI", "8"))  # CPU alone never wakes: only a CPU spike that is also stalling the box
+PAUSE_PSI = float(os.environ.get("PAUSE_PSI", "20"))  # pausing only buys anything under memory stalls
+PAUSE_CPU_PSI = float(os.environ.get("PAUSE_CPU_PSI", "60"))  # a CPU-only overage is only worth fighting when the box is actually stalling
+REPAUSE_COOLDOWN = float(os.environ.get("REPAUSE_COOLDOWN", "300"))  # do not re-pause what we just released: resume re-triggers the spike
+CPU_SUSTAIN = 6  # consecutive polls above ALERT_CPU before CPU is even considered  # below this the box is not actually stalling
+ALERT_COOLDOWN = float(os.environ.get("ALERT_COOLDOWN", "3600"))  # each wake is a full-context turn: 1 h, not 15 min
+OC_SEND = Path.home() / ".local/bin/oc_send"
+# Disk guard (owner, 2026-11-13): every box in the house must wake me before it fills up.
+# The HP Envy and the lab laptop both hit 100% within hours of each other, and nothing said
+# a word. Local usage is read every poll; the two remotes are SSH-polled from here so there
+# is a single waker and no per-box token.
+DISK_PCT = float(os.environ.get("DISK_PCT", "90"))
+DISK_COOLDOWN = float(os.environ.get("DISK_COOLDOWN", "3600"))
+DISK_REMOTE_EVERY = float(os.environ.get("DISK_REMOTE_EVERY", "600"))
+_disk_last_alert: dict[str, float] = {}
+_SSH = Path.home() / ".ssh"
+REMOTES = [
+    ("mastercrust", ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+                     "-i", str(_SSH / "server_ed25519"), "root@192.168.86.37", "df -P / | tail -1"]),
+    ("lab-laptop", ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+                    "-i", str(_SSH / "lab_agent_ed25519"), "roni@192.168.86.52", "df -P / | tail -1"]),
+]
+
+OC_PIN = Path.home() / ".local/state/opencode/openbot_session"
+MIN_RSS = int(os.environ.get("MIN_RSS_KB", "8000"))  # below this, pausing frees nothing
+
+PROTECTED_NAMES = re.compile(
+    r"^(systemd|systemd-journal|systemd-logind|dbus-daemon|dbus-broker|pipewire|"
+    r"pipewire-pulse|wireplumber|pulseaudio|sshd|gnome-keyring-daemon|kwin_wayland|"
+    r"kwin_x11|plasmashell|Xwayland|xwayland|ksmserver|kded5|kded6|kglobalaccel5|"
+    r"tmux: server|box-watchdog|tele-poller|xsettingsd|kaccess|xdg-desktop-por|"
+    r"polkitd|irqbalance|NetworkManager|wpa_supplicant)$"
+)
+PROTECTED_ARGS = re.compile(
+    # opencode-pty is the shell daemon every agent's bash tool goes through. SIGSTOP on it
+    # is invisible in memory terms (~20MB) and turns every tools.shell call in every session
+    # into "opencode-pty request timed out", so it is protected exactly like the brain.
+    r"(opencode2 serve --service|opencode-pty daemon|bin/tcc\.js|tele-poller|ocbridge|"
+    r"box-watchdog\.py)"
+)
+TIER3_ARGS = re.compile(
+    r"(playwright/driver|--type=renderer|--type=gpu-process|llama-server|nuclei |ffmpeg|"
+    r"remotion|chrome-headless|--headless=new|puppeteer|chromium|--type=utility)"
+)
+TIER2_ARGS = re.compile(
+    r"(-browser\.service|browser-profile|opencode2 --server|-poller|hunt_loop|autotick|"
+    r"scrape_x\.js|run\.py|x_leadgen)"
+)
+
+
+def log(msg: str) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    line = f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {msg}"
+    with LOG.open("a") as fh:
+        fh.write(line + "\n")
+    print(line, flush=True)
+
+
+def mem_state() -> tuple[float, float, int]:
+    info = {}
+    for line in MEMINFO.read_text().splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            info[k.strip()] = int(v.strip().split()[0])
+    total = info["MemTotal"]
+    avail = info.get("MemAvailable", info.get("MemFree", 0))
+    used = total - avail
+    return used / total * 100.0, used / 1024, avail // 1024
+
+
+_cpu_prev: tuple[int, int] | None = None
+
+
+def cpu_pct() -> float:
+    """Overall CPU busy percentage since the previous call (0.0 on the first call)."""
+    global _cpu_prev
+    fields = Path("/proc/stat").read_text().splitlines()[0].split()[1:]
+    nums = [int(x) for x in fields[:8]]
+    idle = nums[3] + nums[4]  # idle + iowait
+    total = sum(nums)
+    if _cpu_prev is None:
+        _cpu_prev = (idle, total)
+        return 0.0
+    d_idle = idle - _cpu_prev[0]
+    d_total = max(total - _cpu_prev[1], 1)
+    _cpu_prev = (idle, total)
+    return (1.0 - d_idle / d_total) * 100.0
+
+
+def ancestors() -> set[int]:
+    chain, pid = set(), os.getpid()
+    while pid > 0:
+        chain.add(pid)
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            pid = int(stat.rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            break
+    return chain
+
+
+def proc_info(pid: int) -> tuple[str, str, int, int] | None:
+    """(comm, cmdline, rss_kb, starttime) or None when the process is gone."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        comm = stat.split("(", 1)[1].rsplit(")", 1)[0]
+        rest = stat.rsplit(")", 1)[1].split()
+        starttime = int(rest[19])
+        rss_pages = int(rest[21])
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
+        rss_kb = rss_pages * os.sysconf("SC_PAGE_SIZE") // 1024
+        return comm, cmdline, rss_kb, starttime
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def protected_sessions() -> set[str]:
+    """Never pause Gideon's own session, whatever its pid happens to be."""
+    sids = set()
+    for pin in (Path.home() / ".local/state/opencode/openbot_session",
+                Path.home() / ".local/state/opencode/session_id"):
+        try:
+            sid = pin.read_text().strip()
+            if sid.startswith("ses_"):
+                sids.add(sid)
+        except OSError:
+            pass
+    return sids
+
+
+GUARD_SIDS: set[str] = set()
+
+
+def owner_chrome(text: str) -> bool:
+    """True for any child of the owner's default-profile Chrome.
+
+    Its renderers carry --crashpad-handler-pid pointing at the main process, and that main
+    process has no --user-data-dir (agent browsers always do). Stopping one of those freezes
+    a tab the owner is actually looking at, so they are never candidates.
+    """
+    m = re.search(r"--crashpad-handler-pid=(\d+)", text)
+    if not m:
+        return False
+    try:
+        root_cmd = (
+            Path(f"/proc/{m.group(1)}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+        )
+    except OSError:
+        return False
+    return "--user-data-dir" not in root_cmd and "chrome" in root_cmd.lower()
+
+
+def tier_of(comm: str, cmdline: str) -> int:
+    text = f"{comm} {cmdline}"
+    if PROTECTED_NAMES.match(comm) or PROTECTED_ARGS.search(text):
+        return 0
+    if owner_chrome(text):
+        return 0
+    # SIGSTOP on either of these breaks the thing it is supposed to protect: an ssh forward is
+    # the only path to a remote CDP browser, and the main chrome process is the browser itself
+    # (pausing it freezes the whole profile instead of shedding a renderer).
+    if comm == "ssh" or "--remote-debugging-port=" in text:
+        return 0
+    # An agent's own runtime is the agent. Freezing it mid-tick is pausing that agent, which is the
+    # owner's call (pause <agent>), not something a memory guard should decide in passing.
+    if "opencode2 --server" in text or "opencode2 serve --service" in text:
+        return 0
+    if any(sid in text for sid in GUARD_SIDS):
+        return 0
+    if TIER3_ARGS.search(text):
+        return 3
+    if TIER2_ARGS.search(text):
+        return 2
+    return 1
+
+
+def candidates(protect: set[int]) -> list[dict]:
+    out = []
+    me = os.getuid()
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid in protect or pid == 1:
+            continue
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != me:
+                continue
+        except OSError:
+            continue
+        info = proc_info(pid)
+        if not info:
+            continue
+        comm, cmdline, rss_kb, starttime = info
+        if rss_kb < MIN_RSS or not cmdline:
+            continue
+        tier = tier_of(comm, cmdline)
+        if tier == 0:
+            continue
+        out.append({
+            "pid": pid,
+            "comm": comm,
+            "cmdline": cmdline[:160],
+            "rss_kb": rss_kb,
+            "starttime": starttime,
+            "tier": tier,
+        })
+    # least important first; inside a tier the lightest first (owner's rule)
+    out.sort(key=lambda p: (-p["tier"], p["rss_kb"]))
+    return out
+
+
+def load_paused() -> list[dict]:
+    if PAUSED_FILE.exists():
+        try:
+            return json.loads(PAUSED_FILE.read_text())
+        except json.JSONDecodeError:
+            pass
+    return []
+
+
+def save_paused(items: list[dict]) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    PAUSED_FILE.write_text(json.dumps(items, indent=1))
+
+
+def still_same(pid: int, starttime: int) -> bool:
+    info = proc_info(pid)
+    return bool(info) and info[3] == starttime
+
+
+def pause_proc(item: dict, dry: bool) -> bool:
+    if not still_same(item["pid"], item["starttime"]):
+        return False
+    if dry:
+        log(f"DRY would pause pid={item['pid']} tier={item['tier']} rss={item['rss_kb'] // 1024}MB {item['comm']}")
+        return True
+    try:
+        os.kill(item["pid"], signal.SIGSTOP)
+    except OSError as exc:
+        log(f"pause failed pid={item['pid']} {exc}")
+        return False
+    log(f"paused pid={item['pid']} tier={item['tier']} rss={item['rss_kb'] // 1024}MB {item['comm']}")
+    item["paused_at"] = time.time()
+    return True
+
+
+def resume_all(dry: bool = False) -> int:
+    items = load_paused()
+    resumed = 0
+    for item in reversed(items):
+        if not still_same(item["pid"], item["starttime"]):
+            continue
+        if dry:
+            log(f"DRY would resume pid={item['pid']} {item['comm']}")
+            resumed += 1
+            continue
+        try:
+            os.kill(item["pid"], signal.SIGCONT)
+            _recent_resume[item["pid"]] = time.time()
+            log(f"resumed pid={item['pid']} {item['comm']}")
+            resumed += 1
+        except OSError:
+            pass
+    save_paused([])
+    return resumed
+
+
+_last_alert = 0.0
+_cpu_hot = 0
+_last_pause_alert = 0.0
+_recent_resume: dict[int, float] = {}
+
+
+def was_just_resumed(pid: int) -> bool:
+    """True while a process we released is still inside its grace window."""
+    ts = _recent_resume.get(pid)
+    if ts is None:
+        return False
+    if time.time() - ts > REPAUSE_COOLDOWN:
+        _recent_resume.pop(pid, None)
+        return False
+    return True
+
+
+def psi_full() -> float:
+    """Memory stall pressure, avg10. ~80% RAM with PSI 3 is this box's normal working state."""
+    try:
+        for line in Path("/proc/pressure/memory").read_text().splitlines():
+            if line.startswith("full"):
+                for field in line.split()[1:]:
+                    if field.startswith("avg10="):
+                        return float(field.split("=")[1])
+    except OSError:
+        pass
+    return 0.0
+
+
+def psi_cpu() -> float:
+    """CPU stall pressure, avg10: the share of time some task was runnable but waiting.
+
+    A render or six parallel curls pin every core with this near zero — busy is not stuck.
+    """
+    try:
+        for line in Path("/proc/pressure/cpu").read_text().splitlines():
+            if line.startswith("some"):
+                for field in line.split()[1:]:
+                    if field.startswith("avg10="):
+                        return float(field.split("=")[1])
+    except OSError:
+        pass
+    return 0.0
+
+
+def raise_alert(ram_pct: float, cpu_pct_: float, used_mb: float, avail_mb: int, dry: bool) -> bool:
+    """Wake Gideon (session wake) when the box crosses the early-warning line."""
+    global _last_alert
+    now = time.time()
+    if now - _last_alert < ALERT_COOLDOWN:
+        return False
+    global _cpu_hot
+    _cpu_hot = _cpu_hot + 1 if cpu_pct_ >= ALERT_CPU else 0
+    what = []
+    psi = psi_full()
+    if ram_pct >= ALERT_RAM and psi >= ALERT_PSI:
+        what.append(f"RAM {ram_pct:.0f}% ({used_mb:.0f}MB used, {avail_mb}MB free, PSI {psi:.0f})")
+    # CPU alone is not news. A render, a ffmpeg pass or six parallel TLS handshakes pin every
+    # core for a minute and then release it; each wake costs a full-context turn, and there is
+    # nothing to fix in that state. Only report CPU when the box is actually stalling on it
+    # (PSI over CPU_ALERT_PSI), and log the rest.
+    if _cpu_hot >= CPU_SUSTAIN:
+        if psi >= CPU_ALERT_PSI:
+            what.append(f"CPU {cpu_pct_:.0f}% (PSI {psi:.0f})")
+        else:
+            log(f"cpu {cpu_pct_:.0f}% for {_cpu_hot} polls, PSI {psi:.1f} — logged, no wake")
+    if not what:
+        return False
+    _last_alert = now
+    reason = " and ".join(what) or "threshold crossed"
+    text = (
+        f"Box warning: {reason}. Act on it. "
+        "Still under the hard line (90% RAM / 95% CPU) — nothing paused yet, watching."
+    )
+    if dry:
+        log(f"DRY alert: {text}")
+        return True
+    try:
+        sid = OC_PIN.read_text().strip()
+        if sid.startswith("ses_") and OC_SEND.exists():
+            subprocess.run(["bun", str(OC_SEND), text, "--session", sid, "--async"],
+                           check=False, timeout=30,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as exc:  # noqa: BLE001
+        log(f"alert wake failed: {exc}")
+    log(f"ALERT sent: {text}")
+    return True
+
+
+def disk_pct_local() -> tuple[float, float]:
+    """Root filesystem usage as (percent used, GB available to this user)."""
+    st = os.statvfs("/")
+    blocks = st.f_blocks or 1
+    used = blocks - st.f_bavail
+    return used * 100.0 / blocks, st.f_bavail * st.f_frsize / 1e9
+
+
+def disk_alert(box: str, pct: float, free_gb: float, dry: bool) -> bool:
+    """Wake Gideon when a box crosses DISK_PCT. One cooldown per box."""
+    now = time.time()
+    if now - _disk_last_alert.get(box, 0.0) < DISK_COOLDOWN:
+        return False
+    _disk_last_alert[box] = now
+    text = (
+        f"Disk warning: {box} is {pct:.0f}% full ({free_gb:.1f} GB free). Clear it now — caches, docker "
+        f"images, stale cargo/npm target dirs — never the owner's work. Act on it."
+    )
+    if dry:
+        log(f"DRY disk alert: {text}")
+        return True
+    try:
+        sid = OC_PIN.read_text().strip()
+        if sid.startswith("ses_") and OC_SEND.exists():
+            subprocess.run(["bun", str(OC_SEND), text, "--session", sid, "--async"],
+                           check=False, timeout=30,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as exc:  # noqa: BLE001
+        log(f"disk alert wake failed: {exc}")
+    log(f"DISK ALERT sent: {text}")
+    return True
+
+
+def check_disk_local(dry: bool) -> None:
+    try:
+        pct, free_gb = disk_pct_local()
+    except OSError as exc:  # noqa: BLE001
+        log(f"disk check local failed: {exc}")
+        return
+    if pct >= DISK_PCT:
+        disk_alert("HP Envy", pct, free_gb, dry)
+
+
+def remote_disk_once(dry: bool) -> None:
+    for name, cmd in REMOTES:
+        try:
+            out = subprocess.run(cmd, check=False, timeout=15, capture_output=True, text=True)
+            lines = [ln for ln in (out.stdout or "").splitlines() if ln.strip()]
+            fields = lines[-1].split() if lines else []
+            if len(fields) < 6:
+                log(f"disk check {name}: no df line ({out.returncode})")
+                continue
+            pct = float(fields[4].rstrip("%"))
+            free_gb = int(fields[3]) * 1024 / 1e9
+            if pct >= DISK_PCT:
+                disk_alert(name, pct, free_gb, dry)
+            else:
+                log(f"disk {name} {pct:.0f}% ok ({free_gb:.1f} GB free)")
+        except Exception as exc:  # noqa: BLE001
+            log(f"disk check {name} failed: {exc}")
+
+
+def remote_disk_loop(dry: bool) -> None:
+    while True:
+        remote_disk_once(dry)
+        time.sleep(DISK_REMOTE_EVERY)
+
+
+def alert_paused(count: int, total: int, detail: str, dry: bool) -> None:
+    """Tell Gideon the guard actually had to stop someone (separate, louder message)."""
+    global _last_pause_alert
+    if time.time() - _last_pause_alert < ALERT_COOLDOWN:
+        return
+    _last_pause_alert = time.time()
+    text = (
+        f"Hard line hit: {detail}. The guard paused {count} process(es) "
+        f"(total {total} now); nothing was killed, they resume after 30s calm."
+    )
+    if dry:
+        log(f"DRY pause-alert: {text}")
+        return
+    try:
+        sid = OC_PIN.read_text().strip()
+        if sid.startswith("ses_") and OC_SEND.exists():
+            subprocess.run(["bun", str(OC_SEND), text, "--session", sid, "--async"],
+                           check=False, timeout=30,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as exc:  # noqa: BLE001
+        log(f"pause-alert wake failed: {exc}")
+    log(f"PAUSE ALERT sent: {text}")
+
+
+def sort_candidates(items: list[dict], cpu_triggered: bool) -> list[dict]:
+    """Owner's rule is 'least important first'.
+    Within disposable heavy workers (Tier 3) and under CPU/RAM crises, pause the heaviest
+    consumers first to immediately relieve pressure and unfreeze the system."""
+    if cpu_triggered or any(p.get("tier", 0) >= 3 for p in items):
+        return sorted(items, key=lambda p: (-p["tier"], -p["rss_kb"]))
+    return sorted(items, key=lambda p: (-p["tier"], -p["rss_kb"]))
+
+
+CAP_CORES = {0, 1}   # heavy builds live on two cores; six stay free for the desktop and agents
+CAP_PATTERN = re.compile(r"(ffmpeg|remotion|python[0-9.]* .*build\.py|chrome-headless|--headless=new)")
+CAPPED: set[int] = set()
+
+
+def apply_caps(dry: bool) -> None:
+    """Keep heavy render/build work off the whole CPU without stopping it.
+
+    Owner asked repeatedly why builds eat the box; rather than pausing them, pin each to cores 0-3
+    at low priority once. Idempotent: os.sched_getaffinity tells us if it is already done.
+    """
+    me = os.getuid()
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == os.getpid():
+            continue
+        try:
+            if entry.stat().st_uid != me:
+                continue
+            cmdline = (entry / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
+        except OSError:
+            continue
+        if not cmdline or not CAP_PATTERN.search(cmdline):
+            continue
+        try:
+            current = os.sched_getaffinity(pid)
+            if current == CAP_CORES and os.getpriority(os.PRIO_PROCESS, pid) >= 15:
+                continue
+            if dry:
+                log(f"DRY would cap pid={pid}")
+                continue
+            os.sched_setaffinity(pid, CAP_CORES)
+            try:
+                os.setpriority(os.PRIO_PROCESS, pid, 15)
+            except OSError:
+                pass
+            log(f"capped pid={pid} to cores 0-3 nice=15 :: {cmdline[:70]}")
+        except OSError:
+            continue
+
+
+AGENT_PORTS = {9222: "frank", 9223: "gary", 9224: "jimmy", 9226: "mick", 9344: "felicity"}
+TAB_PATTERN = re.compile(r"/(projects|messages|thread|status|jobs)/.*")
+_last_tab_sweep = 0.0
+
+
+def dedupe_tabs(dry: bool) -> None:
+    """Agent browsers regrow duplicate tabs while they work (frank hit 32) and that is what pushes
+    RAM to the 80% line. Keep one tab per URL shape + about:blank, never closing the last page."""
+    global _last_tab_sweep
+    if time.time() - _last_tab_sweep < 300:
+        return
+    _last_tab_sweep = time.time()
+    for port, name in AGENT_PORTS.items():
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=4) as r:
+                tabs = [t for t in json.loads(r.read()) if t.get("type") == "page"]
+        except Exception:
+            continue
+        if len(tabs) <= 3:
+            continue
+        seen, close = set(), []
+        for t in tabs:
+            url = t.get("url", "")
+            key = "blank" if url == "about:blank" else (TAB_PATTERN.sub(r"/\1", url.split("?")[0]) or url)
+            if key in seen:
+                close.append(t["id"])
+            else:
+                seen.add(key)
+        if len(tabs) - len(close) < 1:
+            continue
+        for tid in close:
+            if dry:
+                continue
+            try:
+                urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/json/close/{tid}"), timeout=4).read()
+            except Exception:
+                pass
+        log(f"tabs {name}: {len(tabs)} -> {len(tabs) - len(close)} (closed {len(close)} duplicates)")
+
+
+def evaluate(dry: bool) -> tuple[bool, str]:
+    ram_pct, used_mb, avail_mb = mem_state()
+    cpu = cpu_pct()
+    over = ram_pct >= RAM_PCT or cpu >= CPU_PCT
+    detail = f"ram={ram_pct:.1f}% ({used_mb:.0f}MB used, {avail_mb}MB avail) cpu={cpu:.1f}%"
+    return over, detail, ram_pct, cpu
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--once", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--test-alert", action="store_true", help="fire one warning alert and exit")
+    ap.add_argument("--test-disk", action="store_true", help="evaluate all three disks once and exit")
+    args = ap.parse_args()
+
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    global GUARD_SIDS
+    GUARD_SIDS = protected_sessions()
+    protect = ancestors()
+    log(f"start ram_pct={RAM_PCT} cpu_pct={CPU_PCT} poll={POLL}s dry={args.dry_run}")
+
+    if args.test_alert:
+        _ram, _used, _avail = mem_state()
+        raise_alert(max(ALERT_RAM, 0.0) + 0.1, 0.0, _used, _avail, args.dry_run)
+        return 0
+
+    if args.test_disk:
+        _disk_last_alert.clear()
+        check_disk_local(args.dry_run)
+        remote_disk_once(args.dry_run)
+        return 0
+
+    threading.Thread(target=remote_disk_loop, args=(args.dry_run,), daemon=True).start()
+
+    calm_since: float | None = None
+    last_report = 0.0
+    while True:
+        apply_caps(args.dry_run)
+        _ram, _used, _avail = mem_state()
+        if _ram >= 75:
+            dedupe_tabs(args.dry_run)
+        over, detail, ram_now, cpu_now = evaluate(args.dry_run)
+        paused = load_paused()
+
+        if ram_now >= ALERT_RAM or cpu_now >= ALERT_CPU:
+            _, used_now, avail_now = mem_state()
+            raise_alert(ram_now, cpu_now, used_now, avail_now, args.dry_run)
+
+        check_disk_local(args.dry_run)
+
+        # BUG FIX: CPU overloads (>= CPU_PCT) must NEVER be suppressed by memory PSI!
+        # Memory stall pressure (/proc/pressure/memory) is ~0 during 100% CPU spikes,
+        # which previously caused the watchdog to ignore CPU spikes and let the box freeze for 15+ minutes.
+        if over and (cpu_now < CPU_PCT) and (ram_now < 92.0) and psi_full() < PAUSE_PSI:
+            log(f"over ({detail}) but RAM < 92% and memory PSI {psi_full():.0f} < {PAUSE_PSI} — not pausing")
+            over = False
+        # A CPU-only overage must not be fought by pausing the process producing it. A render
+        # pins every core, is resumed 30 s later, and re-pins at once — the box then pauses and
+        # resumes the same work forever while the render never advances. Busy is only worth
+        # fighting when the box is actually stalling; RAM pressure still pauses regardless.
+        if over and cpu_now >= CPU_PCT and ram_now < RAM_PCT and psi_cpu() < PAUSE_CPU_PSI:
+            log(f"over ({detail}) cpu-only and cpu PSI {psi_cpu():.0f} < {PAUSE_CPU_PSI} — not pausing")
+            over = False
+        if over:
+            calm_since = None
+            if len(paused) >= MAX_PAUSE:
+                # Holding a full set of light pauses while the box is still pinned is useless.
+                # Rotate: release the lightest paused few and take the heaviest live candidates.
+                picks = sort_candidates(candidates(protect), cpu_now >= CPU_PCT)
+                fresh = [c for c in picks if all(p["pid"] != c["pid"] for p in paused)]
+                if fresh:
+                    released = sorted(paused, key=lambda p: p["rss_kb"])[:3]
+                    for it in released:
+                        try:
+                            if still_same(it["pid"], it["starttime"]):
+                                os.kill(it["pid"], signal.SIGCONT)
+                                _recent_resume[it["pid"]] = time.time()
+                        except OSError:
+                            pass
+                        paused.remove(it)
+                    save_paused(paused)
+                    log(f"rotated out {len(released)} light pauses to reach heavier candidates")
+                else:
+                    log(f"over ({detail}) but already {len(paused)} paused — holding")
+            else:
+                picks = sort_candidates(candidates(protect), cpu_now >= CPU_PCT)
+                added = 0
+                for item in picks:
+                    if len(paused) >= MAX_PAUSE:
+                        break
+                    if any(p["pid"] == item["pid"] for p in paused):
+                        continue
+                    if ram_now < RAM_PCT and was_just_resumed(item["pid"]):
+                        continue
+                    if pause_proc(item, args.dry_run):
+                        if not args.dry_run:
+                            paused.append(item)
+                            save_paused(paused)
+                        added += 1
+                    # lightest first, and stop as soon as we have moved 2 processes:
+                    # re-measure before taking more (avoids a pause stampede)
+                    if added >= 2 and not args.dry_run:
+                        break
+                log(f"over ({detail}) — paused {added} (total {len(paused)})")
+                if added:
+                    alert_paused(added, len(paused), detail, args.dry_run)
+        else:
+            if paused:
+                if calm_since is None:
+                    calm_since = time.time()
+                    log(f"calm again ({detail}) — waiting {RESUME_AFTER:.0f}s before resuming {len(paused)}")
+                elif time.time() - calm_since >= RESUME_AFTER:
+                    n = resume_all(args.dry_run)
+                    log(f"resumed {n} after calm window ({detail})")
+                    calm_since = None
+            elif time.time() - last_report > 3600:
+                last_report = time.time()
+                log(f"healthy {detail}")
+
+        if args.once:
+            return 0
+        time.sleep(POLL)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

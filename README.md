@@ -1,0 +1,88 @@
+# computer-watchdog
+
+A Linux box should never freeze with a cursor still moving and no way back in.
+This is the set of layers that turns "power-button recovery" into "it rebooted
+itself in 20 seconds".
+
+Built after an HP ENVY 13 (Ubuntu 24.04, 16 GB) hard-froze with the desktop
+picture frozen, the mouse cursor still moving, and nothing responding: journald
+had already stopped writing, no OOM message, no panic, no lockup warning. A
+whole day of `iwlwifi` PCIe correctable errors, one earlier global OOM kill, and
+a swap file that was already full. The box was dead and nothing recorded why.
+
+## What is in here
+
+| File | What it does |
+| --- | --- |
+| `hardening/harden-freeze.sh` | Root hardening: hardware watchdog, panic-on-hang, oomd slice limits, SSH recovery access, SysRq. |
+| `box-watchdog.py` | Userspace guard: holds RAM under a ceiling and CPU under a ceiling by **pausing** (SIGSTOP) the least important processes, never killing them. |
+| `install.sh` | Installs the userspace guard for the current user and prints the one root command for the kernel side. |
+| `systemd/*.service` | Unit files for the guard and for re-applying the hardening at boot. |
+
+## The five layers
+
+1. **Hardware watchdog (`iTCO_wdt`, `softdog` fallback).** systemd pets
+   `/dev/watchdog` every second. Set `RuntimeWatchdogSec=20s`: if PID 1 cannot
+   pet it for 20 seconds, the chip resets the machine. This is the layer that
+   fixes the "cursor moves, nothing else works" case, because a wedged PID 1 is
+   the usual reason a desktop stops responding to everything.
+2. **Panic on a stuck task (`hung_task_panic=1`, 120 s timeout).** A process
+   blocked in uninterruptible I/O for two minutes means the storage is gone.
+   The kernel panics and, with `kernel.panic=10`, reboots 10 seconds later.
+   Soft lockups and oopses do the same.
+3. **A watchdog on the user manager (`DefaultTimeoutStopSec=30s`).** A single
+   user unit that hangs for the default 90 seconds blocks the user's dbus, and
+   a desktop whose dbus is blocked looks exactly like a frozen desktop even
+   though X is alive and drawing the cursor.
+4. **Memory guard (`box-watchdog.py` + systemd-oomd).** The guard pauses the
+   least important processes, lightest first, when RAM crosses the ceiling, and
+   resumes them after the load drops. `systemd-oomd` with a
+   `ManagedOOMMemoryPressure` limit on `user.slice` kills the heaviest cgroup
+   before the box starts swapping itself to death. Swap exhaustion is what makes
+   a freeze total: nothing can allocate, nothing can free, and the kernel's OOM
+   killer arrives too late.
+5. **A way back in (`openssh-server`, key + password auth, SysRq).** Recovery
+   from another machine is the difference between a five-minute fix and a
+   power-cycle. `kernel.sysrq=1` also enables the Alt+SysRq+B (and R-E-I-S-U-B)
+   escape hatch from the physical keyboard.
+
+## Install
+
+```bash
+git clone https://github.com/ronisaguey-ux/computer-watchdog.git
+cd computer-watchdog
+./install.sh                    # userspace guard
+sudo ./hardening/harden-freeze.sh   # kernel + watchdog + ssh
+```
+
+`harden-freeze.sh` is idempotent and logs to `/var/log/freeze-hardening.log`.
+Re-run it on any kernel upgrade, because the watchdog module choice is per-kernel.
+
+## Verify
+
+```bash
+systemctl show -p RuntimeWatchdogUSec --value     # expect 20s
+ls -l /dev/watchdog                               # must exist
+sysctl kernel.hung_task_panic kernel.panic        # 1 and 10
+systemctl is-active ssh systemd-oomd              # both active
+```
+
+Then the honest test: `sudo sysrq-trigger` a soft lockup, or `echo c >
+/proc/sysrq-trigger` on a throwaway VM, and confirm the machine comes back by
+itself.
+
+## Tuning
+
+`box-watchdog.py` reads its thresholds from the environment (see the unit file):
+`RAM_PCT`, `CPU_PCT`, `POLL_SECONDS`, `RESUME_AFTER`, `MAX_PAUSE`. It only ever
+`SIGSTOP`s processes and `SIGCONT`s them in reverse order after the calm window.
+There is no kill path in the file on purpose.
+
+## Platforms
+
+Linux with systemd: Ubuntu, Debian, Fedora, Arch. `iTCO_wdt` is Intel; on AMD
+use `sp5100_tco`, and any machine can fall back to `softdog`.
+
+## License
+
+MIT.

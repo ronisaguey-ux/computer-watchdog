@@ -1,0 +1,13 @@
+[Unit]
+Description=Re-apply freeze hardening at boot (watchdog module, sysctl, oomd)
+After=local-fs.target systemd-sysctl.service
+ConditionKernelCommandLine=!no-freeze-hardening
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/computer-watchdog/harden-freeze.sh
+RemainAfterExit=yes
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target
