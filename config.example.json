@@ -1,0 +1,56 @@
+{
+  "_comment": "Copy this file to $XDG_CONFIG_HOME/box-watchdog/config.json (usually ~/.config/box-watchdog/config.json) or point $BOX_WATCHDOG_CONFIG at it. Every key is optional; the built-in default is shown here and env vars (named in each _env comment) win over the file.",
+
+  "state_dir": "~/.local/state/box-watchdog",
+  "oc_send": "~/.local/bin/oc_send",
+  "oc_pin": "~/.local/state/opencode/openbot_session",
+  "ssh_dir": "~/.ssh",
+
+  "ram_pct": 82,
+  "cpu_pct": 95,
+  "poll_seconds": 5,
+  "resume_margin": 5,
+  "resume_after": 30,
+  "max_pause": 25,
+
+  "alert_ram_pct": 80,
+  "alert_cpu_pct": 80,
+  "alert_psi": 25,
+  "cpu_alert_psi": 8,
+  "pause_psi": 20,
+  "pause_cpu_psi": 60,
+  "repause_cooldown": 300,
+  "cpu_sustain_polls": 6,
+  "alert_cooldown": 3600,
+
+  "dedupe_ram_pct": 75,
+  "pause_ram_guard": 92,
+  "rotate_release": 3,
+  "pause_batch": 2,
+  "tab_dedupe_seconds": 300,
+  "report_interval_seconds": 3600,
+  "cdp_timeout_seconds": 4,
+  "wake_timeout_seconds": 30,
+  "min_rss_kb": 8000,
+
+  "cap_cores": [0, 1],
+  "cap_nice": 15,
+
+  "disk_pct": 90,
+  "disk_cooldown": 3600,
+  "disk_remote_every": 600,
+  "remote_timeout_seconds": 15,
+  "local_box_name": "local",
+
+  "_remotes_comment": "Disks polled over ssh from this host. key is a file name inside ssh_dir; leave it empty to use the default agent key.",
+  "remotes": [
+    {"name": "mastercrust", "host": "root@192.168.86.37", "key": "server_ed25519"},
+    {"name": "lab-laptop", "host": "user@192.168.86.52", "key": "lab_agent_ed25519"}
+  ],
+
+  "_cdp_browsers_comment": "CDP port -> label of the browsers whose duplicate tabs get swept (empty disables the sweep).",
+  "cdp_browsers": {
+    "9222": "browser-a",
+    "9223": "browser-b"
+  }
+}
