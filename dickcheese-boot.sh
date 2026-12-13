@@ -49,6 +49,15 @@ ACER_SSH=$(asowner timeout 40 ssh -i "$OWNER_HOME/.ssh/lab_agent_ed25519" \
   "$ACER_HOST" 'timeout 12 ssh -o BatchMode=yes hp-envy "echo ACER-TO-BOX-OK"' 2>&1 | tail -1)
 log "sshd=$SSHD enabled=$SSHD_ENABLED port22_listeners=$PORT22 acer_access=${ACER_SSH:-none}"
 
+# --- wait for the user manager ---------------------------------------------
+# lingering is enabled, so the user manager starts at boot without a login; it
+# still takes a few seconds, and every userctl below needs its bus.
+for i in $(seq 1 60); do
+  [ -S "$RT/bus" ] && break
+  sleep 2
+done
+log "user bus: $([ -S "$RT/bus" ] && echo up || echo MISSING after 120s)"
+
 # --- resume --------------------------------------------------------------
 log "starting opencode2-serve"
 userctl start opencode2-serve.service >/dev/null 2>&1
@@ -63,6 +72,21 @@ asowner "$OWNER_HOME/.local/bin/stack-boot-resume" >> "$LOG" 2>&1
 FAILED_USER=$(userctl list-units --failed --no-legend --plain 2>/dev/null | wc -l)
 LOAD=$(cat /proc/loadavg)
 log "resume done: user_failed=$FAILED_USER load=$LOAD"
+# --- heartbeat: the watcher was told to stay quiet, tell it to start again --
+HB_RESULT=$(asowner timeout 40 ssh -i "$OWNER_HOME/.ssh/lab_agent_ed25519" \
+  -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new \
+  "$ACER_HOST" 'rm -f ~/.heartbeat/hp-envy.disabled && echo rearmed' 2>&1 | tail -1)
+log "heartbeat: ${HB_RESULT:-rearm failed}"
+for i in $(seq 1 36); do
+  BEAT_AGE=$(asowner timeout 20 ssh -i "$OWNER_HOME/.ssh/lab_agent_ed25519" \
+    -o BatchMode=yes -o ConnectTimeout=5 "$ACER_HOST" \
+    'f=~/.heartbeat/hp-envy.latest.json; [ -f "$f" ] && echo $(( $(date +%s) - $(stat -c %Y "$f") ))' 2>/dev/null | tail -1)
+  case "$BEAT_AGE" in ''|*[!0-9]*) BEAT_AGE=9999 ;; esac
+  [ "$BEAT_AGE" -lt 600 ] && break
+  sleep 5
+done
+log "heartbeat: newest beat ${BEAT_AGE:-unknown}s old"
+HB_STATE=$([ "${BEAT_AGE:-9999}" -lt 600 ] && echo beating || echo STALE)
 
 # --- report -------------------------------------------------------------
 REPORT=$(printf '%s\n' \
@@ -71,7 +95,8 @@ REPORT=$(printf '%s\n' \
   "failed: system $FAILED_SYS, user $FAILED_USER | $DISK | $MEM | swap $SWAP" \
   "watchdog $WATCHDOG | zram $ZRAM | load $LOAD" \
   "ssh: $SSHD (port22=$PORT22) | watcher access: ${ACER_SSH:-FAILED}" \
-  "fleet resumed: $(asowner "$OWNER_HOME/.local/bin/pause" list 2>/dev/null | tr '\n' ';' | cut -c1-160)")
+  "heartbeat: $HB_STATE (${BEAT_AGE:-?}s old), watcher ${HB_RESULT:-not rearmed}" \
+  "fleet resumed: $(asowner "$OWNER_HOME/.local/bin/pause" --list 2>/dev/null | tr '\n' ';' | cut -c1-160)")
 
 log "report: $REPORT"
 asowner "$OWNER_HOME/.local/bin/tele-send-agent" gideon "$REPORT" >> "$LOG" 2>&1

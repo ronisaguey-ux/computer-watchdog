@@ -1,0 +1,14 @@
+[Unit]
+Description=dickcheese: verify the upgrade, resume the fleet, wake Gideon
+After=network-online.target local-fs.target
+Wants=network-online.target
+ConditionPathExists=/var/lib/dickcheese/pending
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/computer-watchdog/dickcheese-boot.sh
+TimeoutStartSec=1800
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
