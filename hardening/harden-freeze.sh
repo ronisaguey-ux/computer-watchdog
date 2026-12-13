@@ -6,6 +6,7 @@
 #
 # Idempotent. Every run appends to /var/log/freeze-hardening.log.
 set -u
+export GREP_OVERRIDE=1   # the shell's grep shim is for agents, not for root scripts
 LOG=/var/log/freeze-hardening.log
 touch "$LOG" 2>/dev/null; exec >>"$LOG" 2>&1
 echo "=== $(date -Is) harden start"
@@ -27,6 +28,24 @@ printf 'PubkeyAuthentication yes\nPasswordAuthentication yes\nPermitRootLogin no
   > /etc/ssh/sshd_config.d/00-recovery.conf
 systemctl enable ssh >/dev/null 2>&1
 systemctl restart ssh
+
+# The watcher machine gets its own key in, so it can log in and investigate a
+# wedged box without a password. Idempotent: the key is matched by its body.
+OWNER_USER=${HARDEN_OWNER:-roni-saguey}
+OWNER_HOME=$(getent passwd "$OWNER_USER" | cut -d: -f6)
+ACER_PUB='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMkgA0w6FiekC4MtvoSoB972c1/xGdWLx8gn05d74B3v acer-recovery@acer'
+ACER_BODY=$(echo "$ACER_PUB" | awk '{print $2}')
+if [ -n "$OWNER_HOME" ] && [ -d "$OWNER_HOME" ]; then
+  install -d -m 700 -o "$OWNER_USER" -g "$OWNER_USER" "$OWNER_HOME/.ssh"
+  AK="$OWNER_HOME/.ssh/authorized_keys"
+  touch "$AK"; chown "$OWNER_USER:$OWNER_USER" "$AK"; chmod 600 "$AK"
+  if ! grep -qF "$ACER_BODY" "$AK"; then
+    echo "$ACER_PUB" >> "$AK"
+    echo "acer recovery key appended to $AK"
+  else
+    echo "acer recovery key already present in $AK"
+  fi
+fi
 
 # --- 2. hardware watchdog ---------------------------------------------------
 # iTCO_wdt is the Intel chipset timer; softdog is a pure-software fallback.
@@ -139,6 +158,7 @@ echo "device=$(ls -l /dev/watchdog 2>&1)"
 systemctl show watchdog0.service -p RuntimeWatchdogUSec --value 2>/dev/null
 echo "runtime_watchdog=$(systemctl show -p RuntimeWatchdogUSec --value)"
 echo "ssh=$(systemctl is-active ssh) enabled=$(systemctl is-enabled ssh)"
+ss -ltn 2>/dev/null | grep -qE ':22\b' && echo "port 22 listening=yes" || echo "port 22 listening=NO"
 echo "zram=$(cat /sys/block/zram0/disksize 2>/dev/null) prio=$(cat /sys/block/zram0/queue/../swap_priority 2>/dev/null)"
 swapon --show=NAME,TYPE,SIZE,PRIO 2>/dev/null
 echo "journal_sync=$(grep -E '^SyncIntervalSec' /etc/systemd/journald.conf)"

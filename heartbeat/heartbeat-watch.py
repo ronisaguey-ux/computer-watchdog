@@ -33,6 +33,7 @@ TELE_AGENT = os.environ.get("HEARTBEAT_TELE_AGENT", "")      # e.g. gideon -> te
 PIN_FILE = Path(os.path.expanduser(os.environ.get(
     "HEARTBEAT_PIN", "~/.local/state/opencode/openbot_session")))
 OC2 = os.path.expanduser(os.environ.get("HEARTBEAT_OC2", "~/.local/bin/oc2"))
+BOX_SSH = os.environ.get("HEARTBEAT_BOX_SSH", "hp-envy")   # ssh alias the agent should use
 
 
 def log(line: str) -> None:
@@ -111,11 +112,12 @@ def alert_silent(age_min: int, payload: dict) -> None:
         f"OWNER ALERT: {NAME} missed its heartbeat for {age_min} minutes "
         f"(last beat {last_seen}, kernel {kernel}). "
         f"Investigate from this machine now, in this order and do not ask first: "
-        f"1) `ping -c3 <box>` and `ssh -o ConnectTimeout=8 <box> uptime`; "
+        f"1) `ping -c3 {BOX_SSH}` and `ssh -o ConnectTimeout=8 {BOX_SSH} uptime`; "
         f"2) if ssh responds, collect `uptime`, `cat /proc/loadavg`, "
         f"`free -m`, `journalctl -b -p err --no-pager -n 40`, "
         f"`systemctl --failed --no-legend`, and the tail of ~/.local/state/heartbeat/send.log; "
-        f"3) look for a freeze: `journalctl -b --no-pager | tail -40` on the box, "
+        f"3) look for a freeze: `journalctl -b --no-pager | tail -40` on the box (the ssh "
+        f"alias is {BOX_SSH}; if it refused, say the box never accepted ssh), "
         f"and `journalctl -b -1 --no-pager | tail -30` if it rebooted; "
         f"4) if it is up but wedged and you have a way to reboot it, reboot it; "
         f"if it is unreachable, say so plainly. "
