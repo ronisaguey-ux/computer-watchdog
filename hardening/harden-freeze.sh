@@ -23,9 +23,12 @@ setcfg() {   # setcfg <file> <key> <value>  - replaces a commented or existing k
 DEBIAN_FRONTEND=noninteractive apt-get update -qq
 DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq openssh-server
 ssh-keygen -A >/dev/null 2>&1
+# Ubuntu ships 50-cloud-init.conf which usually says PasswordAuthentication no.
+# sshd applies these drop-ins in filename order, so this has to sort last.
 install -d -m 755 /etc/ssh/sshd_config.d
 printf 'PubkeyAuthentication yes\nPasswordAuthentication yes\nPermitRootLogin no\n' \
-  > /etc/ssh/sshd_config.d/00-recovery.conf
+  > /etc/ssh/sshd_config.d/99-recovery.conf
+rm -f /etc/ssh/sshd_config.d/00-recovery.conf
 systemctl enable ssh >/dev/null 2>&1
 systemctl restart ssh
 
