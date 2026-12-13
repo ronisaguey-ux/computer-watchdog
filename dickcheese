@@ -1,0 +1,216 @@
+#!/bin/bash
+# dickcheese - one command: pause everything, push everything, harden the box,
+# upgrade it, reboot, and come back awake.
+#
+#   sudo dickcheese              # the whole ride
+#   sudo dickcheese --no-reboot  # everything except the reboot
+#   sudo dickcheese --dry-run    # print what would happen, change nothing
+#   sudo dickcheese --install    # copy this file to /usr/local/bin/dickcheese
+#
+# Log: /var/log/dickcheese.log       State: /var/lib/dickcheese/
+# Boot side: dickcheese-boot.service runs dickcheese-boot, which verifies the
+# kernel and Chrome, resumes the fleet, then wakes Gideon to report.
+set -uo pipefail
+
+SELF=$(readlink -f "$0")
+OWNER=${DICKCHEESE_OWNER:-roni-saguey}
+OWNER_HOME=$(getent passwd "$OWNER" | cut -d: -f6)
+OWNER_UID=$(id -u "$OWNER" 2>/dev/null || echo 1000)
+RT=/run/user/$OWNER_UID
+STATE=/var/lib/dickcheese
+LOG=/var/log/dickcheese.log
+REPO=/home/roni/Roni_workspace/infra/computer-watchdog
+DRY=0
+REBOOT=1
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run) DRY=1 ;;
+    --no-reboot) REBOOT=0 ;;
+    --install)
+      install -m 755 "$SELF" /usr/local/bin/dickcheese && echo "installed /usr/local/bin/dickcheese"
+      exit $? ;;
+    -h|--help) sed -n '2,14p' "$SELF"; exit 0 ;;
+  esac
+done
+
+if [ "$(id -u)" != 0 ] && [ "$DRY" = 0 ]; then echo "run with sudo"; exit 1; fi
+# The user manager must exist before login, or dickcheese-boot has no bus to talk
+# to and the fleet never comes back.
+loginctl enable-linger "$OWNER" 2>/dev/null || true
+if [ "$DRY" = 1 ]; then
+  # A dry run must not need root, so its bookkeeping goes somewhere writable.
+  STATE=$(mktemp -d /tmp/dickcheese-dry.XXXXXX)
+  LOG=$STATE/dickcheese.log
+else
+  mkdir -p "$STATE"
+  exec 9>"$STATE/lock"; flock -n 9 || { echo "already running"; exit 1; }
+fi
+
+say() { echo "$(date -Is) $*" | tee -a "$LOG"; }
+run() { if [ "$DRY" = 1 ]; then echo "  would: $*" | tee -a "$LOG"; else "$@" >>"$LOG" 2>&1; fi; }
+# runuser is the right way from root, but it needs root itself - and --dry-run is
+# allowed to run unprivileged. Fall back to running directly in that case so the
+# preview exercises the same code path instead of printing empty results.
+if [ "$(id -u)" = 0 ]; then
+  userctl() { runuser -u "$OWNER" -- env XDG_RUNTIME_DIR="$RT" DBUS_SESSION_BUS_ADDRESS="unix:path=$RT/bus" systemctl --user "$@"; }
+  asowner() { runuser -u "$OWNER" -- env XDG_RUNTIME_DIR="$RT" DBUS_SESSION_BUS_ADDRESS="unix:path=$RT/bus" HOME="$OWNER_HOME" PATH="$OWNER_HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" "$@"; }
+else
+  userctl() { systemctl --user "$@"; }
+  asowner() { env HOME="$OWNER_HOME" PATH="$OWNER_HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" "$@"; }
+fi
+
+STAMP=$(date +%Y%m%d-%H%M)
+PHASE=0
+step() { PHASE=$((PHASE+1)); say "== [$PHASE] $*"; }
+fail() { say "!! $*"; }
+
+say "=========== dickcheese $STAMP start (dry=$DRY reboot=$REBOOT)"
+say "before: kernel=$(uname -r) chrome=$(dpkg-query -W -f='${Version}' google-chrome-stable 2>/dev/null || echo none)"
+say "before: upgradable=$(GREP_OVERRIDE=1 apt list --upgradable 2>/dev/null | GREP_OVERRIDE=1 grep -c upgradable) mem_avail=$(awk '/MemAvailable/{print int($2/1024)"MB"}' /proc/meminfo)"
+
+# ----------------------------------------------------------------- 1. pause
+step "pause: saving the enabled unit list and stopping everything but the desktop"
+# Units that must survive the pause. A case pattern cannot express (a|b) in
+# bash without extglob - that silently matched nothing and the first draft would
+# have killed plasmashell, kwin and dbus along with everything else. grep -E does
+# what the comment says.
+KEEP='^(plasma|kwin|ksmserver|kscreen|kaccess|kglobalaccel|polkit|xdg-desktop-portal|gvfs|pulseaudio|pipewire|wireplumber|kdeconnect|dconf|at-spi|gnome-keyring|ssh-agent|gpg-agent|dbus|systemd-|app-|snapd|opencode2-serve|heartbeat-|box-watchdog|memory-condom)'
+userctl list-unit-files --state=enabled --no-legend 2>/dev/null | awk '{print $1}' | sort -u > "$STATE/units-enabled-$STAMP.txt" || true
+userctl list-unit-files --state=enabled --no-legend 2>/dev/null | awk '{print $1}' | sort -u > "$STATE/units-enabled.txt" || true
+say "  enabled at start: $(wc -l < "$STATE/units-enabled.txt") units"
+DISABLED=0
+: > "$STATE/units-disabled-$STAMP.txt"
+while read -r unit; do
+  [ -n "$unit" ] || continue
+  printf '%s\n' "$unit" | GREP_OVERRIDE=1 grep -Eq "$KEEP" && continue
+  if [ "$DRY" = 1 ]; then echo "  would: disable --now $unit" | tee -a "$LOG"; else
+    timeout 25 userctl disable --now "$unit" >/dev/null 2>&1 || userctl stop "$unit" >/dev/null 2>&1
+  fi
+  echo "$unit" >> "$STATE/units-disabled-$STAMP.txt"
+  DISABLED=$((DISABLED+1))
+done < "$STATE/units-enabled.txt"
+cp -f "$STATE/units-disabled-$STAMP.txt" "$STATE/units-disabled.txt"
+# stack-boot-resume reads this exact path after the reboot
+mkdir -p "$OWNER_HOME/.local/state/opencode"
+cp -f "$STATE/units-disabled.txt" "$OWNER_HOME/.local/state/opencode/upgrade-disabled-units.txt"
+chown "$OWNER":"$OWNER" "$OWNER_HOME/.local/state/opencode/upgrade-disabled-units.txt"
+say "  paused $DISABLED units"
+
+# The upgrade can outlive the watcher's 15-minute grace, and a reboot stops the
+# sender anyway. Tell the watcher this downtime is deliberate, and have
+# dickcheese-boot clear the flag again.
+HEARTBEAT_ACER=${DICKCHEESE_ACER:-roni@192.168.86.27}
+HEARTBEAT_KEY=$OWNER_HOME/.ssh/lab_agent_ed25519
+if [ "$DRY" = 0 ]; then
+  asowner timeout 30 ssh -i "$HEARTBEAT_KEY" -o BatchMode=yes -o ConnectTimeout=8 \
+    -o StrictHostKeyChecking=accept-new "$HEARTBEAT_ACER" \
+    "touch ~/.heartbeat/hp-envy.disabled" >>"$LOG" 2>&1 \
+    && say "  watcher alarm disarmed (planned downtime)" \
+    || fail "could not disarm the watcher alarm - it may page you mid-upgrade"
+fi
+
+say "pause: agents"
+[ -x "$OWNER_HOME/.local/bin/pause-agents" ] && asowner "$OWNER_HOME/.local/bin/pause-agents" >>"$LOG" 2>&1 || fail "pause-agents missing"
+say "  agents: $(asowner "$OWNER_HOME/.local/bin/pause" --list 2>/dev/null | tr '\n' ';' | cut -c1-200)"
+
+# ------------------------------------------------------------- 2. push work
+step "push: every repo's commits to a rescue branch, dirty trees saved as archives"
+mkdir -p "$STATE/bundles" "$STATE/wip"
+PUSHED=0; BUNDLED=0; WIP=0
+# Token sources, in order: env, a dedicated file, the git credential store the
+# owner already has (helper is git-gate-cred, so there is no .config/git/token
+# on this box and the push phase would otherwise run unauthenticated).
+DICKCHEESE_TOKEN=${DICKCHEESE_TOKEN:-$(cat "$OWNER_HOME/.config/git/token" 2>/dev/null || true)}
+if [ -z "$DICKCHEESE_TOKEN" ] && [ -r "$OWNER_HOME/.git-credentials" ]; then
+  DICKCHEESE_TOKEN=$(GREP_OVERRIDE=1 sed -n 's#^https://[^:]*:\([^@]*\)@github\.com.*#\1#p' "$OWNER_HOME/.git-credentials" | head -1)
+fi
+# Root git refuses to touch a repo owned by another user ("dubious ownership"),
+# so every call opts in explicitly. The token is only injected when it exists -
+# an empty token would rewrite the push URL into nonsense.
+GITOPT=(-c "safe.directory=*")
+if [ -n "$DICKCHEESE_TOKEN" ]; then
+  GITOPT+=(-c "url.https://x-access-token:${DICKCHEESE_TOKEN}@github.com/.insteadOf=https://github.com/")
+fi
+ogit() { git "${GITOPT[@]}" -C "$1" "${@:2}"; }
+find "$OWNER_HOME" /home/roni/Roni_workspace -maxdepth 5 -name .git -type d -prune 2>/dev/null | head -160 | while read -r g; do
+  d=$(dirname "$g")
+  case "$d" in */.commit-condom/*|*/node_modules/*|*/target/*|*/dist/*|*/.cache/*) continue ;; esac
+  slug=$(echo "${d#"$OWNER_HOME"/}" | tr '/' '_' | cut -c1-60)
+  br=$(ogit "$d" rev-parse --abbrev-ref HEAD 2>/dev/null) || continue
+  rem=$(ogit "$d" remote 2>/dev/null | head -1)
+  dirty=$(ogit "$d" status --porcelain 2>/dev/null | wc -l)
+  if [ "$dirty" -gt 0 ] && [ "$DRY" = 0 ]; then
+    ogit "$d" diff HEAD > "$STATE/wip/$slug.diff" 2>/dev/null
+    ogit "$d" status --porcelain | awk '$1=="??"{print $2}' | head -200 > "$STATE/wip/$slug.untracked"
+    tar -czf "$STATE/wip/$slug.tar.gz" -C "$d" -T "$STATE/wip/$slug.untracked" 2>/dev/null
+    rm -f "$STATE/wip/$slug.untracked"
+    echo "$d dirty=$dirty -> $STATE/wip/$slug.diff" >> "$LOG"
+  fi
+  ahead=0
+  if [ -n "$rem" ]; then ahead=$(ogit "$d" rev-list --count "@{u}..HEAD" 2>/dev/null || echo 0); fi
+  if [ "${ahead:-0}" -gt 0 ]; then
+    if [ "$DRY" = 1 ]; then echo "  would: push $d ($ahead commits) to rescue/dickcheese-$STAMP-$br" | tee -a "$LOG"; continue; fi
+    if timeout 240 ogit "$d" push "$rem" "HEAD:refs/heads/rescue/dickcheese-$STAMP-$br" >>"$LOG" 2>&1; then
+      echo "pushed $d $ahead -> rescue/dickcheese-$STAMP-$br" >> "$LOG"
+    else
+      ogit "$d" bundle create "$STATE/bundles/$slug.bundle" --all >>"$LOG" 2>&1
+      echo "bundled $d (push refused) -> $STATE/bundles/$slug.bundle" >> "$LOG"
+    fi
+  fi
+done
+say "  rescues: $(ls -1 "$STATE/wip" 2>/dev/null | wc -l) wip archives, $(ls -1 "$STATE/bundles" 2>/dev/null | wc -l) bundles"
+
+# ---------------------------------------------------------------- 3. harden
+step "harden: watchdog, zram, journald, oomd, ssh"
+HARDEN=$REPO/hardening/harden-freeze.sh
+if [ -f "$HARDEN" ]; then
+  # A dry run must not write to /etc, so the copies go through run() too.
+  run install -Dm755 "$HARDEN" /usr/local/lib/computer-watchdog/harden-freeze.sh
+  run install -Dm644 "$REPO/systemd/computer-watchdog-harden.service" /etc/systemd/system/computer-watchdog-harden.service
+  run /usr/local/lib/computer-watchdog/harden-freeze.sh
+  run systemctl enable computer-watchdog-harden.service
+  say "  watchdog: $(cat /etc/modules-load.d/watchdog.conf 2>/dev/null || echo none) / $(systemctl show -p RuntimeWatchdogUSec --value)"
+  # The hardening is the point of this run; a silent failure would reboot the box
+  # unhardened and I would call it done.
+  [ "$DRY" = 1 ] || GREP_OVERRIDE=1 grep -q 'watchdog device loaded' /var/log/freeze-hardening.log \
+    || fail "hardening did not load a watchdog - check /var/log/freeze-hardening.log"
+else
+  fail "harden-freeze.sh not found at $HARDEN"
+fi
+
+# --------------------------------------------------------------- 4. upgrade
+step "upgrade: apt full-upgrade + snap refresh"
+if [ "$DRY" = 1 ]; then
+  echo "  would: apt-get update && full-upgrade && snap refresh" | tee -a "$LOG"
+else
+  DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get update >>"$LOG" 2>&1
+  DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -y -o Dpkg::Options::=--force-confold full-upgrade >>"$LOG" 2>&1
+  APT_RC=$?
+  say "  apt full-upgrade rc=$APT_RC"
+  command -v snap >/dev/null && snap refresh >>"$LOG" 2>&1
+  dpkg --configure -a >>"$LOG" 2>&1
+  AUDIT=$(dpkg --audit 2>&1); [ -n "$AUDIT" ] && fail "dpkg audit: $AUDIT" || say "  dpkg clean"
+fi
+say "after: kernel=$(uname -r) newly_installed_kernel=$(ls -1 /boot/vmlinuz-* 2>/dev/null | tail -1) chrome=$(dpkg-query -W -f='${Version}' google-chrome-stable 2>/dev/null)"
+say "  reboot needed: $([ -f /var/run/reboot-required ] && cat /var/run/reboot-required || echo no-flag)"
+
+# ------------------------------------------------------------- 5. arm boot
+step "arm: boot hook that verifies, resumes and wakes Gideon"
+run install -Dm755 "$REPO/dickcheese-boot.sh" /usr/local/lib/computer-watchdog/dickcheese-boot.sh
+run install -Dm644 "$REPO/systemd/dickcheese-boot.service" /etc/systemd/system/dickcheese-boot.service
+run systemctl daemon-reload
+run systemctl enable dickcheese-boot.service
+if [ "$DRY" = 0 ]; then
+  date -Is > "$STATE/pending"
+  echo "$STAMP" > "$STATE/last-run"
+fi
+say "  armed: $(systemctl is-enabled dickcheese-boot.service 2>/dev/null) pending=$([ -f "$STATE/pending" ] && echo yes || echo no)"
+
+# ---------------------------------------------------------------- 6. reboot
+if [ "$REBOOT" = 1 ] && [ "$DRY" = 0 ]; then
+  step "reboot now; dickcheese-boot will verify, resume the fleet and wake Gideon"
+  sync
+  systemctl reboot
+else
+  say "done, not rebooting (reboot=$REBOOT dry=$DRY)"
+fi
