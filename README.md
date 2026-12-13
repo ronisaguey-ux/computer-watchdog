@@ -96,7 +96,8 @@ heartbeat watcher so a long upgrade does not page anyone, arms
 `dickcheese-boot.service`, then upgrades and reboots. The boot hook verifies the
 kernel, Chrome, dpkg and the watchdog, waits for the user manager, resumes the
 fleet from the saved list, rearms the watcher, and sends the evidence to the
-owner on Telegram plus a wake to Gideon to double-check it.
+owner on Telegram plus a wake to the configured agent (`DICKCHEESE_TELE_AGENT`)
+to double-check it.
 
 Logs: `/var/log/dickcheese.log`, `/var/log/dickcheese-boot.log`,
 `/var/log/freeze-hardening.log`. State: `/var/lib/dickcheese/`.
@@ -116,10 +117,27 @@ itself.
 
 ## Tuning
 
-`box-watchdog.py` reads its thresholds from the environment (see the unit file):
-`RAM_PCT`, `CPU_PCT`, `POLL_SECONDS`, `RESUME_AFTER`, `MAX_PAUSE`. It only ever
-`SIGSTOP`s processes and `SIGCONT`s them in reverse order after the calm window.
-There is no kill path in the file on purpose.
+Nothing about a deployment is hardcoded. Every value has a named `DEFAULT_*`
+fallback in `box-watchdog.py` and can be overridden by a config file and/or an
+environment variable:
+
+1. **Config file** (recommended): copy `config.example.json` to
+   `$XDG_CONFIG_HOME/box-watchdog/config.json` (usually
+   `~/.config/box-watchdog/config.json`) or anywhere and point
+   `BOX_WATCHDOG_CONFIG` at it. Every key is documented in that file.
+2. **Environment** (wins over the file; see `systemd/box-watchdog.service`):
+   `RAM_PCT`, `CPU_PCT`, `POLL_SECONDS`, `RESUME_AFTER`, `MAX_PAUSE`,
+   `DISK_PCT`, `BOX_WATCHDOG_CONFIG`, `BOX_WATCHDOG_OC_SEND`,
+   `BOX_WATCHDOG_OC_PIN`, `BOX_WATCHDOG_STATE_DIR`, `CDP_BROWSERS`,
+   `REMOTES`, `CAP_CORES`, `CAP_NICE`, `LOCAL_BOX_NAME`, ...
+
+The two values a fresh install almost always changes are `remotes` (which boxes
+are ssh-polled for disk usage) and `cdp_browsers` (which CDP ports hold browsers
+whose duplicate tabs get swept). Both default to this author's fleet; set them
+to `[]` / `{}` to turn those behaviours off.
+
+`box-watchdog.py` only ever `SIGSTOP`s processes and `SIGCONT`s them in reverse
+order after the calm window. There is no kill path in the file on purpose.
 
 ## Platforms
 
