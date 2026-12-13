@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-"""Box-level RAM/CPU guardian for roni-saguey-HP-ENVY — never kills, only pauses.
+"""Box-level RAM/CPU guardian — never kills, only pauses.
 
 Owner's rule (2026-10-21): keep the machine under 90% RAM and 95% CPU; when it goes
 over, pause the *least important* processes first (lightest first inside a tier), and
@@ -49,45 +49,155 @@ def _own_inbox():
 
 OWN_INBOX = _own_inbox()
 
+# ---------------------------------------------------------------------------
+# Configuration
+#
+# Every deployment value lives here as a named DEFAULT_* fallback and can be
+# overridden, in order of precedence, by:
+#
+#   1. environment variables (the names documented in config.example.json)
+#   2. a JSON config file at $BOX_WATCHDOG_CONFIG, or
+#      $XDG_CONFIG_HOME/box-watchdog/config.json (~/.config/box-watchdog/config.json)
+#
+# The defaults reproduce this box's historical behaviour exactly; a fresh clone
+# with no config file and no env vars behaves the same way out of the box.
+# ---------------------------------------------------------------------------
+CONFIG_PATH = Path(os.environ.get(
+    "BOX_WATCHDOG_CONFIG",
+    os.path.join(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")),
+                 "box-watchdog", "config.json"),
+))
+
+
+def _load_config(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+CFG: dict = _load_config(CONFIG_PATH)
+
+
+def _env(key: str, env_name: str, default):
+    """env var > config file key > built-in default."""
+    raw = os.environ.get(env_name)
+    if raw is None:
+        raw = CFG.get(key, default)
+    return raw
+
+
+def num(key: str, env_name: str, default: float) -> float:
+    return float(_env(key, env_name, default))
+
+
+def integer(key: str, env_name: str, default: int) -> int:
+    return int(_env(key, env_name, default))
+
+
+def _cores(key: str, env_name: str, default) -> set[int]:
+    """CPU set: a list in the config file, a comma/space list in the env var."""
+    raw = os.environ.get(env_name)
+    if raw is None:
+        raw = CFG.get(key, default)
+    if isinstance(raw, int):
+        return {raw}
+    if isinstance(raw, str):
+        return {int(part) for part in raw.replace(",", " ").split()}
+    return {int(part) for part in raw}
+
+
+DEFAULT_STATE_DIR = Path.home() / ".local/state/box-watchdog"
+DEFAULT_OC_SEND = Path.home() / ".local/bin/oc_send"
+DEFAULT_OC_PIN = Path.home() / ".local/state/opencode/openbot_session"
+# Remote disks polled by the single waker on this host. Each entry is
+# [name, ssh-target, key-file-name]; override with "remotes" in the config file.
+DEFAULT_REMOTES = [
+    ("mastercrust", "root@192.168.86.37", "server_ed25519"),
+    ("lab-laptop", "roni@192.168.86.52", "lab_agent_ed25519"),
+]
+# CDP ports of the agent browsers whose duplicate tabs get swept.
+DEFAULT_CDP_BROWSERS = {9222: "frank", 9223: "gary", 9224: "jimmy", 9226: "mick", 9344: "felicity"}
+
 MEMINFO = Path("/proc/meminfo")
-STATE_DIR = Path.home() / ".local/state/box-watchdog"
+STATE_DIR = Path(os.path.expanduser(str(_env("state_dir", "BOX_WATCHDOG_STATE_DIR", DEFAULT_STATE_DIR))))
 LOG = STATE_DIR / "watchdog.log"
 PAUSED_FILE = STATE_DIR / "paused.json"
 
-RAM_PCT = float(os.environ.get("RAM_PCT", "82"))
-CPU_PCT = float(os.environ.get("CPU_PCT", "95"))
-POLL = float(os.environ.get("POLL_SECONDS", "5"))
-HYSTERESIS = float(os.environ.get("RESUME_MARGIN", "5"))
-RESUME_AFTER = float(os.environ.get("RESUME_AFTER", "30"))
-MAX_PAUSE = int(os.environ.get("MAX_PAUSE", "25"))
-ALERT_RAM = float(os.environ.get("ALERT_RAM_PCT", "80"))
-ALERT_CPU = float(os.environ.get("ALERT_CPU_PCT", "80"))
-ALERT_PSI = float(os.environ.get("ALERT_PSI", "25"))
-CPU_ALERT_PSI = float(os.environ.get("CPU_ALERT_PSI", "8"))  # CPU alone never wakes: only a CPU spike that is also stalling the box
-PAUSE_PSI = float(os.environ.get("PAUSE_PSI", "20"))  # pausing only buys anything under memory stalls
-PAUSE_CPU_PSI = float(os.environ.get("PAUSE_CPU_PSI", "60"))  # a CPU-only overage is only worth fighting when the box is actually stalling
-REPAUSE_COOLDOWN = float(os.environ.get("REPAUSE_COOLDOWN", "300"))  # do not re-pause what we just released: resume re-triggers the spike
-CPU_SUSTAIN = 6  # consecutive polls above ALERT_CPU before CPU is even considered  # below this the box is not actually stalling
-ALERT_COOLDOWN = float(os.environ.get("ALERT_COOLDOWN", "3600"))  # each wake is a full-context turn: 1 h, not 15 min
-OC_SEND = Path.home() / ".local/bin/oc_send"
+RAM_PCT = num("ram_pct", "RAM_PCT", 82)
+CPU_PCT = num("cpu_pct", "CPU_PCT", 95)
+POLL = num("poll_seconds", "POLL_SECONDS", 5)
+HYSTERESIS = num("resume_margin", "RESUME_MARGIN", 5)
+RESUME_AFTER = num("resume_after", "RESUME_AFTER", 30)
+MAX_PAUSE = integer("max_pause", "MAX_PAUSE", 25)
+ALERT_RAM = num("alert_ram_pct", "ALERT_RAM_PCT", 80)
+ALERT_CPU = num("alert_cpu_pct", "ALERT_CPU_PCT", 80)
+ALERT_PSI = num("alert_psi", "ALERT_PSI", 25)
+CPU_ALERT_PSI = num("cpu_alert_psi", "CPU_ALERT_PSI", 8)  # CPU alone never wakes: only a CPU spike that is also stalling the box
+PAUSE_PSI = num("pause_psi", "PAUSE_PSI", 20)  # pausing only buys anything under memory stalls
+PAUSE_CPU_PSI = num("pause_cpu_psi", "PAUSE_CPU_PSI", 60)  # a CPU-only overage is only worth fighting when the box is actually stalling
+REPAUSE_COOLDOWN = num("repause_cooldown", "REPAUSE_COOLDOWN", 300)  # do not re-pause what we just released: resume re-triggers the spike
+CPU_SUSTAIN = integer("cpu_sustain_polls", "CPU_SUSTAIN_POLLS", 6)  # consecutive polls above ALERT_CPU before CPU is even considered
+ALERT_COOLDOWN = num("alert_cooldown", "ALERT_COOLDOWN", 3600)  # each wake is a full-context turn: 1 h, not 15 min
+OC_SEND = Path(os.path.expanduser(str(_env("oc_send", "BOX_WATCHDOG_OC_SEND", DEFAULT_OC_SEND))))
 # Disk guard (owner, 2026-11-13): every box in the house must wake me before it fills up.
 # The HP Envy and the lab laptop both hit 100% within hours of each other, and nothing said
 # a word. Local usage is read every poll; the two remotes are SSH-polled from here so there
 # is a single waker and no per-box token.
-DISK_PCT = float(os.environ.get("DISK_PCT", "90"))
-DISK_COOLDOWN = float(os.environ.get("DISK_COOLDOWN", "3600"))
-DISK_REMOTE_EVERY = float(os.environ.get("DISK_REMOTE_EVERY", "600"))
+DISK_PCT = num("disk_pct", "DISK_PCT", 90)
+DISK_COOLDOWN = num("disk_cooldown", "DISK_COOLDOWN", 3600)
+DISK_REMOTE_EVERY = num("disk_remote_every", "DISK_REMOTE_EVERY", 600)
+REMOTE_TIMEOUT = num("remote_timeout_seconds", "REMOTE_TIMEOUT_SECONDS", 15)
 _disk_last_alert: dict[str, float] = {}
-_SSH = Path.home() / ".ssh"
-REMOTES = [
-    ("mastercrust", ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
-                     "-i", str(_SSH / "server_ed25519"), "root@192.168.86.37", "df -P / | tail -1"]),
-    ("lab-laptop", ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
-                    "-i", str(_SSH / "lab_agent_ed25519"), "roni@192.168.86.52", "df -P / | tail -1"]),
-]
+_SSH = Path(os.path.expanduser(str(_env("ssh_dir", "BOX_WATCHDOG_SSH_DIR", Path.home() / ".ssh"))))
 
-OC_PIN = Path.home() / ".local/state/opencode/openbot_session"
-MIN_RSS = int(os.environ.get("MIN_RSS_KB", "8000"))  # below this, pausing frees nothing
+
+def _build_remotes() -> list[tuple[str, list[str]]]:
+    """ssh commands for the remote disks ("remotes" in the config file).
+
+    Accepts either {"name", "host", "key"} objects or the legacy
+    [name, host, key] triples, so an existing config keeps working.
+    """
+    raw = _env("remotes", "REMOTES", DEFAULT_REMOTES)
+    if isinstance(raw, str):
+        # env var form: a JSON array
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            log(f"REMOTES is not valid JSON, using the built-in defaults")
+            raw = DEFAULT_REMOTES
+    out = []
+    for item in raw:
+        if isinstance(item, dict):
+            name, host, key = item.get("name"), item.get("host"), item.get("key", "")
+        else:
+            name, host, key = (list(item) + ["", ""])[:3]
+        if not name or not host:
+            continue
+        cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
+        if key:
+            cmd += ["-i", str(_SSH / key)]
+        cmd += [str(host), "df -P / | tail -1"]
+        out.append((str(name), cmd))
+    return out
+
+
+REMOTES = _build_remotes()
+
+OC_PIN = Path(os.path.expanduser(str(_env("oc_pin", "BOX_WATCHDOG_OC_PIN", DEFAULT_OC_PIN))))
+MIN_RSS = integer("min_rss_kb", "MIN_RSS_KB", 8000)  # below this, pausing frees nothing
+
+# Tuning knobs for the pause / sweep loops.
+DEDUPE_RAM_PCT = num("dedupe_ram_pct", "DEDUPE_RAM_PCT", 75)          # sweep tabs only above this RAM
+PAUSE_RAM_GUARD = num("pause_ram_guard", "PAUSE_RAM_GUARD", 92)       # never pause below this RAM%
+ROTATE_RELEASE = integer("rotate_release", "ROTATE_RELEASE", 3)       # light pauses released per rotation
+PAUSE_BATCH = integer("pause_batch", "PAUSE_BATCH", 2)               # max new pauses per tick
+TAB_DEDUPE_SECONDS = num("tab_dedupe_seconds", "TAB_DEDUPE_SECONDS", 300)
+REPORT_INTERVAL = num("report_interval_seconds", "REPORT_INTERVAL_SECONDS", 3600)
+CDP_TIMEOUT = num("cdp_timeout_seconds", "CDP_TIMEOUT_SECONDS", 4)
+WAKE_TIMEOUT = num("wake_timeout_seconds", "WAKE_TIMEOUT_SECONDS", 30)
+CAP_CORES = _cores("cap_cores", "CAP_CORES", [0, 1])
+CAP_NICE = integer("cap_nice", "CAP_NICE", 15)
 
 PROTECTED_NAMES = re.compile(
     r"^(systemd|systemd-journal|systemd-logind|dbus-daemon|dbus-broker|pipewire|"
@@ -180,7 +290,7 @@ def proc_info(pid: int) -> tuple[str, str, int, int] | None:
 
 
 def protected_sessions() -> set[str]:
-    """Never pause Gideon's own session, whatever its pid happens to be."""
+    """Never pause a pinned session (the pin file), whatever its pid happens to be."""
     sids = set()
     for pin in (Path.home() / ".local/state/opencode/openbot_session",
                 Path.home() / ".local/state/opencode/session_id"):
@@ -378,7 +488,7 @@ def psi_cpu() -> float:
 
 
 def raise_alert(ram_pct: float, cpu_pct_: float, used_mb: float, avail_mb: int, dry: bool) -> bool:
-    """Wake Gideon (session wake) when the box crosses the early-warning line."""
+    """Wake the configured session (session wake) when the box crosses the early-warning line."""
     global _last_alert
     now = time.time()
     if now - _last_alert < ALERT_COOLDOWN:
@@ -413,7 +523,7 @@ def raise_alert(ram_pct: float, cpu_pct_: float, used_mb: float, avail_mb: int, 
         sid = OC_PIN.read_text().strip()
         if sid.startswith("ses_") and OC_SEND.exists():
             subprocess.run(["bun", str(OC_SEND), text, "--session", sid, "--async"],
-                           check=False, timeout=30,
+                           check=False, timeout=WAKE_TIMEOUT,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception as exc:  # noqa: BLE001
         log(f"alert wake failed: {exc}")
@@ -430,7 +540,7 @@ def disk_pct_local() -> tuple[float, float]:
 
 
 def disk_alert(box: str, pct: float, free_gb: float, dry: bool) -> bool:
-    """Wake Gideon when a box crosses DISK_PCT. One cooldown per box."""
+    """Wake the configured session when a box crosses DISK_PCT. One cooldown per box."""
     now = time.time()
     if now - _disk_last_alert.get(box, 0.0) < DISK_COOLDOWN:
         return False
@@ -446,7 +556,7 @@ def disk_alert(box: str, pct: float, free_gb: float, dry: bool) -> bool:
         sid = OC_PIN.read_text().strip()
         if sid.startswith("ses_") and OC_SEND.exists():
             subprocess.run(["bun", str(OC_SEND), text, "--session", sid, "--async"],
-                           check=False, timeout=30,
+                           check=False, timeout=WAKE_TIMEOUT,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception as exc:  # noqa: BLE001
         log(f"disk alert wake failed: {exc}")
@@ -461,13 +571,13 @@ def check_disk_local(dry: bool) -> None:
         log(f"disk check local failed: {exc}")
         return
     if pct >= DISK_PCT:
-        disk_alert("HP Envy", pct, free_gb, dry)
+        disk_alert(str(_env("local_box_name", "LOCAL_BOX_NAME", "local")), pct, free_gb, dry)
 
 
 def remote_disk_once(dry: bool) -> None:
     for name, cmd in REMOTES:
         try:
-            out = subprocess.run(cmd, check=False, timeout=15, capture_output=True, text=True)
+            out = subprocess.run(cmd, check=False, timeout=REMOTE_TIMEOUT, capture_output=True, text=True)
             lines = [ln for ln in (out.stdout or "").splitlines() if ln.strip()]
             fields = lines[-1].split() if lines else []
             if len(fields) < 6:
@@ -490,7 +600,7 @@ def remote_disk_loop(dry: bool) -> None:
 
 
 def alert_paused(count: int, total: int, detail: str, dry: bool) -> None:
-    """Tell Gideon the guard actually had to stop someone (separate, louder message)."""
+    """Tell the configured session the guard actually had to stop someone (separate, louder message)."""
     global _last_pause_alert
     if time.time() - _last_pause_alert < ALERT_COOLDOWN:
         return
@@ -506,7 +616,7 @@ def alert_paused(count: int, total: int, detail: str, dry: bool) -> None:
         sid = OC_PIN.read_text().strip()
         if sid.startswith("ses_") and OC_SEND.exists():
             subprocess.run(["bun", str(OC_SEND), text, "--session", sid, "--async"],
-                           check=False, timeout=30,
+                           check=False, timeout=WAKE_TIMEOUT,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception as exc:  # noqa: BLE001
         log(f"pause-alert wake failed: {exc}")
@@ -522,7 +632,7 @@ def sort_candidates(items: list[dict], cpu_triggered: bool) -> list[dict]:
     return sorted(items, key=lambda p: (-p["tier"], -p["rss_kb"]))
 
 
-CAP_CORES = {0, 1}   # heavy builds live on two cores; six stay free for the desktop and agents
+# heavy builds live on two cores (cap_cores); the rest stay free for the desktop and agents
 CAP_PATTERN = re.compile(r"(ffmpeg|remotion|python[0-9.]* .*build\.py|chrome-headless|--headless=new)")
 CAPPED: set[int] = set()
 
@@ -550,36 +660,50 @@ def apply_caps(dry: bool) -> None:
             continue
         try:
             current = os.sched_getaffinity(pid)
-            if current == CAP_CORES and os.getpriority(os.PRIO_PROCESS, pid) >= 15:
+            if current == CAP_CORES and os.getpriority(os.PRIO_PROCESS, pid) >= CAP_NICE:
                 continue
             if dry:
                 log(f"DRY would cap pid={pid}")
                 continue
             os.sched_setaffinity(pid, CAP_CORES)
             try:
-                os.setpriority(os.PRIO_PROCESS, pid, 15)
+                os.setpriority(os.PRIO_PROCESS, pid, CAP_NICE)
             except OSError:
                 pass
-            log(f"capped pid={pid} to cores 0-3 nice=15 :: {cmdline[:70]}")
+            log(f"capped pid={pid} to cores {sorted(CAP_CORES)} nice={CAP_NICE} :: {cmdline[:70]}")
         except OSError:
             continue
 
 
-AGENT_PORTS = {9222: "frank", 9223: "gary", 9224: "jimmy", 9226: "mick", 9344: "felicity"}
+def _cdp_browsers() -> dict[int, str]:
+    """port -> label for the CDP browsers to sweep ("cdp_browsers" in the config file)."""
+    raw = _env("cdp_browsers", "CDP_BROWSERS", DEFAULT_CDP_BROWSERS)
+    if isinstance(raw, str):
+        # env var form: a JSON object of port -> label
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return dict(DEFAULT_CDP_BROWSERS)
+    if isinstance(raw, dict):
+        return {int(port): str(name) for port, name in raw.items()}
+    return {int(port): str(name) for port, name in raw}
+
+
+AGENT_PORTS = _cdp_browsers()
 TAB_PATTERN = re.compile(r"/(projects|messages|thread|status|jobs)/.*")
 _last_tab_sweep = 0.0
 
 
 def dedupe_tabs(dry: bool) -> None:
-    """Agent browsers regrow duplicate tabs while they work (frank hit 32) and that is what pushes
+    """Agent browsers regrow duplicate tabs while they work (32 seen on one) and that is what pushes
     RAM to the 80% line. Keep one tab per URL shape + about:blank, never closing the last page."""
     global _last_tab_sweep
-    if time.time() - _last_tab_sweep < 300:
+    if time.time() - _last_tab_sweep < TAB_DEDUPE_SECONDS:
         return
     _last_tab_sweep = time.time()
     for port, name in AGENT_PORTS.items():
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=4) as r:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=CDP_TIMEOUT) as r:
                 tabs = [t for t in json.loads(r.read()) if t.get("type") == "page"]
         except Exception:
             continue
@@ -599,7 +723,7 @@ def dedupe_tabs(dry: bool) -> None:
             if dry:
                 continue
             try:
-                urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/json/close/{tid}"), timeout=4).read()
+                urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/json/close/{tid}"), timeout=CDP_TIMEOUT).read()
             except Exception:
                 pass
         log(f"tabs {name}: {len(tabs)} -> {len(tabs) - len(close)} (closed {len(close)} duplicates)")
@@ -645,7 +769,7 @@ def main() -> int:
     while True:
         apply_caps(args.dry_run)
         _ram, _used, _avail = mem_state()
-        if _ram >= 75:
+        if _ram >= DEDUPE_RAM_PCT:
             dedupe_tabs(args.dry_run)
         over, detail, ram_now, cpu_now = evaluate(args.dry_run)
         paused = load_paused()
@@ -659,8 +783,8 @@ def main() -> int:
         # BUG FIX: CPU overloads (>= CPU_PCT) must NEVER be suppressed by memory PSI!
         # Memory stall pressure (/proc/pressure/memory) is ~0 during 100% CPU spikes,
         # which previously caused the watchdog to ignore CPU spikes and let the box freeze for 15+ minutes.
-        if over and (cpu_now < CPU_PCT) and (ram_now < 92.0) and psi_full() < PAUSE_PSI:
-            log(f"over ({detail}) but RAM < 92% and memory PSI {psi_full():.0f} < {PAUSE_PSI} — not pausing")
+        if over and (cpu_now < CPU_PCT) and (ram_now < PAUSE_RAM_GUARD) and psi_full() < PAUSE_PSI:
+            log(f"over ({detail}) but RAM < {PAUSE_RAM_GUARD:.0f}% and memory PSI {psi_full():.0f} < {PAUSE_PSI} — not pausing")
             over = False
         # A CPU-only overage must not be fought by pausing the process producing it. A render
         # pins every core, is resumed 30 s later, and re-pins at once — the box then pauses and
@@ -677,7 +801,7 @@ def main() -> int:
                 picks = sort_candidates(candidates(protect), cpu_now >= CPU_PCT)
                 fresh = [c for c in picks if all(p["pid"] != c["pid"] for p in paused)]
                 if fresh:
-                    released = sorted(paused, key=lambda p: p["rss_kb"])[:3]
+                    released = sorted(paused, key=lambda p: p["rss_kb"])[:ROTATE_RELEASE]
                     for it in released:
                         try:
                             if still_same(it["pid"], it["starttime"]):
@@ -707,7 +831,7 @@ def main() -> int:
                         added += 1
                     # lightest first, and stop as soon as we have moved 2 processes:
                     # re-measure before taking more (avoids a pause stampede)
-                    if added >= 2 and not args.dry_run:
+                    if added >= PAUSE_BATCH and not args.dry_run:
                         break
                 log(f"over ({detail}) — paused {added} (total {len(paused)})")
                 if added:
@@ -721,7 +845,7 @@ def main() -> int:
                     n = resume_all(args.dry_run)
                     log(f"resumed {n} after calm window ({detail})")
                     calm_since = None
-            elif time.time() - last_report > 3600:
+            elif time.time() - last_report > REPORT_INTERVAL:
                 last_report = time.time()
                 log(f"healthy {detail}")
 
