@@ -138,7 +138,10 @@ systemctl enable --now systemd-oomd >/dev/null 2>&1
 
 # --- 9. protect the things you need to fix the box --------------------------
 protect() {   # protect <unit> <oom-score>
-  local unit=$1 score=$2 dir=/etc/systemd/system/${unit}.d
+  # bash expands every word before `local` assigns any of them, so ${unit} here
+  # is still unset and `set -u` aborted the whole hardening run at boot.
+  local unit=$1 score=$2
+  local dir=/etc/systemd/system/${unit}.d
   install -d -m 755 "$dir"
   printf '[Service]\nOOMScoreAdjust=%s\n' "$score" > "$dir/oom-protect.conf"
 }
