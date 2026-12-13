@@ -1,5 +1,5 @@
 [Unit]
-Description=dickcheese: verify the upgrade, resume the fleet, wake Gideon
+Description=dickcheese: verify the upgrade, resume the fleet, wake the agent
 After=network-online.target local-fs.target
 Wants=network-online.target
 ConditionPathExists=/var/lib/dickcheese/pending

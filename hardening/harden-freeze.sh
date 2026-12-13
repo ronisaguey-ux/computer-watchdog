@@ -36,7 +36,8 @@ systemctl restart ssh
 # wedged box without a password. Idempotent: the key is matched by its body.
 OWNER_USER=${HARDEN_OWNER:-roni-saguey}
 OWNER_HOME=$(getent passwd "$OWNER_USER" | cut -d: -f6)
-ACER_PUB='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMkgA0w6FiekC4MtvoSoB972c1/xGdWLx8gn05d74B3v acer-recovery@acer'
+# Recovery workstation public key added to authorized_keys (override with HARDEN_RECOVERY_PUB).
+ACER_PUB=${HARDEN_RECOVERY_PUB:-'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMkgA0w6FiekC4MtvoSoB972c1/xGdWLx8gn05d74B3v acer-recovery@acer'}
 ACER_BODY=$(echo "$ACER_PUB" | awk '{print $2}')
 if [ -n "$OWNER_HOME" ] && [ -d "$OWNER_HOME" ]; then
   install -d -m 700 -o "$OWNER_USER" -g "$OWNER_USER" "$OWNER_HOME/.ssh"
