@@ -4,8 +4,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-Environment=HEARTBEAT_NAME=hp-envy
-Environment=HEARTBEAT_TARGET=roni@192.168.86.27
-Environment=HEARTBEAT_KEY=%h/.ssh/lab_agent_ed25519
+# Runtime settings come from ~/.config/heartbeat/config.json or the environment;
+# the script's DEFAULT_* constants are used when neither sets them.
 ExecStart=%h/.local/bin/heartbeat-send.py
 TimeoutStartSec=120
