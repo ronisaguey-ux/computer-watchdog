@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""heartbeat-watch.py - runs on the watcher machine (the Acer).
+
+Every 2 minutes it looks at the newest heartbeat file from the monitored box.
+If that heartbeat is older than HEARTBEAT_GRACE seconds it:
+
+  1. sends the owner a Telegram message saying a heartbeat was missed,
+  2. wakes the local opencode agent with the diagnostics it needs to
+     investigate the dead box from here,
+  3. repeats at most once per HEARTBEAT_REPEAT seconds while the box stays
+     silent, and sends one recovery message when it comes back.
+
+It never runs a command against the dead box itself: the agent decides how to
+investigate. Everything it does is appended to events.log.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+WATCH = Path(os.path.expanduser(os.environ.get("HEARTBEAT_DIR", "~/.heartbeat")))
+STATE = Path(os.path.expanduser(os.environ.get("HEARTBEAT_WATCH_STATE",
+                                              "~/.local/state/heartbeat-watch")))
+NAME = os.environ.get("HEARTBEAT_NAME", "hp-envy")
+GRACE = int(os.environ.get("HEARTBEAT_GRACE", "900"))        # 15 min = 3 missed beats
+REPEAT = int(os.environ.get("HEARTBEAT_REPEAT", "1800"))     # re-alert every 30 min
+TELE = os.path.expanduser(os.environ.get("HEARTBEAT_TELE", "~/.local/bin/tele-report"))
+TELE_AGENT = os.environ.get("HEARTBEAT_TELE_AGENT", "")      # e.g. gideon -> tele-send-gideon
+PIN_FILE = Path(os.path.expanduser(os.environ.get(
+    "HEARTBEAT_PIN", "~/.local/state/opencode/openbot_session")))
+OC2 = os.path.expanduser(os.environ.get("HEARTBEAT_OC2", "~/.local/bin/oc2"))
+
+
+def log(line: str) -> None:
+    STATE.mkdir(parents=True, exist_ok=True)
+    with (STATE / "events.log").open("a", encoding="utf-8") as handle:
+        handle.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {line}\n")
+
+
+def read_state() -> dict:
+    try:
+        return json.loads((STATE / f"{NAME}.state.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def write_state(state: dict) -> None:
+    STATE.mkdir(parents=True, exist_ok=True)
+    (STATE / f"{NAME}.state.json").write_text(json.dumps(state, indent=2) + "\n")
+
+
+def newest_heartbeat() -> tuple[int | None, dict]:
+    """Return (timestamp, payload) of the newest heartbeat file, or (None, {})."""
+    best_ts, best = None, {}
+    for path in sorted(WATCH.glob(f"{NAME}*.json")):
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        ts = int(data.get("ts") or path.stat().st_mtime)
+        if best_ts is None or ts > best_ts:
+            best_ts, best = ts, data
+    return best_ts, best
+
+
+def run(argv: list[str], timeout: int = 60, stdin: str | None = None) -> tuple[int, str]:
+    try:
+        done = subprocess.run(argv, input=stdin, text=True,
+                              capture_output=True, timeout=timeout)
+        return done.returncode, (done.stdout + done.stderr).strip()
+    except (subprocess.TimeoutExpired, OSError) as error:
+        return 1, str(error)
+
+
+def tell_owner(text: str) -> None:
+    if TELE_AGENT:
+        code, out = run([os.path.expanduser(f"~/.local/bin/tele-send-{TELE_AGENT}"), text])
+    else:
+        code, out = run([TELE, text])
+    log(f"tele rc={code} {out[:120]}")
+
+
+def wake_agent(text: str) -> None:
+    """Wake the local opencode agent with a job, if this machine runs one."""
+    try:
+        pin = PIN_FILE.read_text().strip()
+    except OSError:
+        log("no agent pin - skipped wake")
+        return
+    if not pin.startswith("ses"):
+        log(f"bad pin {pin!r} - skipped wake")
+        return
+    code, out = run([OC2, "send", pin, text], timeout=120)
+    log(f"wake rc={code} {out[:160]}")
+
+
+def alert_silent(age_min: int, payload: dict) -> None:
+    last_seen = payload.get("iso", "never")
+    kernel = payload.get("kernel", "?")
+    text = (
+        f"MISSED HEARTBEAT - {NAME} has been silent {age_min} min.\n"
+        f"Last beat {last_seen} (kernel {kernel}).\n"
+        f"Waking the Acer agent to investigate."
+    )
+    tell_owner(text)
+    wake_agent(
+        f"OWNER ALERT: {NAME} missed its heartbeat for {age_min} minutes "
+        f"(last beat {last_seen}, kernel {kernel}). "
+        f"Investigate from this machine now, in this order and do not ask first: "
+        f"1) `ping -c3 <box>` and `ssh -o ConnectTimeout=8 <box> uptime`; "
+        f"2) if ssh responds, collect `uptime`, `cat /proc/loadavg`, "
+        f"`free -m`, `journalctl -b -p err --no-pager -n 40`, "
+        f"`systemctl --failed --no-legend`, and the tail of ~/.local/state/heartbeat/send.log; "
+        f"3) look for a freeze: `journalctl -b --no-pager | tail -40` on the box, "
+        f"and `journalctl -b -1 --no-pager | tail -30` if it rebooted; "
+        f"4) if it is up but wedged and you have a way to reboot it, reboot it; "
+        f"if it is unreachable, say so plainly. "
+        f"Then report the findings and any fix to the owner on Telegram in one short message. "
+        f"Never run sudo on the box."
+    )
+
+
+def main() -> int:
+    STATE.mkdir(parents=True, exist_ok=True)
+    now = int(time.time())
+    beat, payload = newest_heartbeat()
+    state = read_state()
+
+    if beat is None:
+        # Nothing has ever arrived. Only complain if the watcher has been armed long enough.
+        first = int(state.get("first_run") or now)
+        state["first_run"] = first
+        write_state(state)
+        if now - first > GRACE and not state.get("alerting"):
+            tell_owner(
+                f"MISSED HEARTBEAT - {NAME} has never delivered a heartbeat "
+                f"since this watcher was armed {now - first} s ago."
+            )
+            wake_agent(
+                f"OWNER ALERT: {NAME} has never delivered a heartbeat to this "
+                f"watcher ({WATCH}). Check whether the sender is installed and "
+                f"running there, fix it, and report to the owner on Telegram."
+            )
+            state.update(alerting=True, last_alert=now)
+            write_state(state)
+        return 0
+
+    age = now - beat
+    if age <= GRACE:
+        if state.get("alerting"):
+            tell_owner(
+                f"HEARTBEAT RESTORED - {NAME} is alive again "
+                f"(last beat {age // 60} min ago)."
+            )
+            log("recovered")
+            state.update(alerting=False, last_alert=0)
+            write_state(state)
+        return 0
+
+    if state.get("alerting") and now - int(state.get("last_alert") or 0) < REPEAT:
+        return 0
+
+    age_min = age // 60
+    alert_silent(age_min, payload)
+    state.update(alerting=True, last_alert=now, last_age_min=age_min)
+    write_state(state)
+    log(f"alerted age={age_min}min")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
