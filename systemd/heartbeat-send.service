@@ -1,0 +1,11 @@
+[Unit]
+Description=Heartbeat: tell the watcher machine this box is alive
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=HEARTBEAT_NAME=hp-envy
+Environment=HEARTBEAT_TARGET=roni@192.168.86.27
+Environment=HEARTBEAT_KEY=%h/.ssh/lab_agent_ed25519
+ExecStart=%h/.local/bin/heartbeat-send.py
+TimeoutStartSec=120
