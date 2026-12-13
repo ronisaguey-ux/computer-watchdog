@@ -18,14 +18,48 @@ import sys
 import time
 from pathlib import Path
 
-NAME = os.environ.get("HEARTBEAT_NAME") or socket.gethostname().split(".")[0]
-TARGETS = os.environ.get("HEARTBEAT_TARGET", "roni@192.168.86.27").split()
-KEY = os.path.expanduser(os.environ.get("HEARTBEAT_KEY", "~/.ssh/lab_agent_ed25519"))
-REMOTE_DIR = os.environ.get("HEARTBEAT_REMOTE_DIR", ".heartbeat")
-STATE_DIR = Path(os.path.expanduser(os.environ.get("HEARTBEAT_STATE", "~/.local/state/heartbeat")))
-CONNECT_TIMEOUT = int(os.environ.get("HEARTBEAT_CONNECT_TIMEOUT", "10"))
-CALL_TIMEOUT = int(os.environ.get("HEARTBEAT_CALL_TIMEOUT", "30"))
-ATTEMPTS = int(os.environ.get("HEARTBEAT_ATTEMPTS", "2"))
+DEFAULT_NAME = socket.gethostname().split(".")[0]
+DEFAULT_TARGETS = "roni@192.168.86.27"
+DEFAULT_KEY = "~/.ssh/lab_agent_ed25519"
+DEFAULT_REMOTE_DIR = ".heartbeat"
+DEFAULT_STATE = "~/.local/state/heartbeat"
+DEFAULT_CONNECT_TIMEOUT = 10
+DEFAULT_CALL_TIMEOUT = 30
+DEFAULT_ATTEMPTS = 2
+
+CONFIG_PATH = Path(os.environ.get(
+    "HEARTBEAT_CONFIG",
+    os.path.join(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")),
+                 "heartbeat", "config.json"),
+))
+
+
+def _load_config() -> dict:
+    try:
+        return json.loads(CONFIG_PATH.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+CFG = _load_config()
+
+
+def setting(key: str, env_name: str, default):
+    """env var, else config file key, else the built-in default."""
+    value = os.environ.get(env_name)
+    if value is None:
+        value = CFG.get(key, default)
+    return value
+
+
+NAME = str(setting("name", "HEARTBEAT_NAME", DEFAULT_NAME))
+TARGETS = str(setting("target", "HEARTBEAT_TARGET", DEFAULT_TARGETS)).split()
+KEY = os.path.expanduser(str(setting("key", "HEARTBEAT_KEY", DEFAULT_KEY)))
+REMOTE_DIR = str(setting("remote_dir", "HEARTBEAT_REMOTE_DIR", DEFAULT_REMOTE_DIR))
+STATE_DIR = Path(os.path.expanduser(str(setting("state_dir", "HEARTBEAT_STATE", DEFAULT_STATE))))
+CONNECT_TIMEOUT = int(setting("connect_timeout", "HEARTBEAT_CONNECT_TIMEOUT", DEFAULT_CONNECT_TIMEOUT))
+CALL_TIMEOUT = int(setting("call_timeout", "HEARTBEAT_CALL_TIMEOUT", DEFAULT_CALL_TIMEOUT))
+ATTEMPTS = int(setting("attempts", "HEARTBEAT_ATTEMPTS", DEFAULT_ATTEMPTS))
 
 
 def meminfo() -> dict[str, int]:

@@ -22,19 +22,55 @@ import sys
 import time
 from pathlib import Path
 
-WATCH = Path(os.path.expanduser(os.environ.get("HEARTBEAT_DIR", "~/.heartbeat")))
-STATE = Path(os.path.expanduser(os.environ.get("HEARTBEAT_WATCH_STATE",
-                                              "~/.local/state/heartbeat-watch")))
-NAME = os.environ.get("HEARTBEAT_NAME", "hp-envy")
-GRACE = int(os.environ.get("HEARTBEAT_GRACE", "900"))        # 15 min = 3 missed beats
-INTERVAL = int(os.environ.get("HEARTBEAT_INTERVAL", "120"))   # how often this watcher runs
-REPEAT = int(os.environ.get("HEARTBEAT_REPEAT", "1800"))     # re-alert every 30 min
-TELE = os.path.expanduser(os.environ.get("HEARTBEAT_TELE", "~/.local/bin/tele-report"))
-TELE_AGENT = os.environ.get("HEARTBEAT_TELE_AGENT", "")      # e.g. gideon -> tele-send-gideon
-PIN_FILE = Path(os.path.expanduser(os.environ.get(
-    "HEARTBEAT_PIN", "~/.local/state/opencode/openbot_session")))
-OC2 = os.path.expanduser(os.environ.get("HEARTBEAT_OC2", "~/.local/bin/oc2"))
-BOX_SSH = os.environ.get("HEARTBEAT_BOX_SSH", "hp-envy")   # ssh alias the agent should use
+DEFAULT_DIR = "~/.heartbeat"
+DEFAULT_WATCH_STATE = "~/.local/state/heartbeat-watch"
+DEFAULT_NAME = "hp-envy"
+DEFAULT_GRACE = 900            # 15 min = 3 missed beats
+DEFAULT_INTERVAL = 120         # how often this watcher runs
+DEFAULT_REPEAT = 1800          # re-alert every 30 min
+DEFAULT_TELE = "~/.local/bin/tele-report"
+DEFAULT_TELE_AGENT = ""        # e.g. <agent> -> tele-send-<agent>
+DEFAULT_PIN = "~/.local/state/opencode/openbot_session"
+DEFAULT_OC2 = "~/.local/bin/oc2"
+DEFAULT_BOX_SSH = "hp-envy"    # ssh alias the agent should use
+
+CONFIG_PATH = Path(os.environ.get(
+    "HEARTBEAT_CONFIG",
+    os.path.join(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")),
+                 "heartbeat", "config.json"),
+))
+
+
+def _load_config() -> dict:
+    try:
+        return json.loads(CONFIG_PATH.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+CFG = _load_config()
+
+
+def setting(key: str, env_name: str, default):
+    """env var, else config file key, else the built-in default."""
+    value = os.environ.get(env_name)
+    if value is None:
+        value = CFG.get(key, default)
+    return value
+
+
+WATCH = Path(os.path.expanduser(str(setting("dir", "HEARTBEAT_DIR", DEFAULT_DIR))))
+STATE = Path(os.path.expanduser(str(setting("watch_state", "HEARTBEAT_WATCH_STATE",
+                                            DEFAULT_WATCH_STATE))))
+NAME = str(setting("name", "HEARTBEAT_NAME", DEFAULT_NAME))
+GRACE = int(setting("grace", "HEARTBEAT_GRACE", DEFAULT_GRACE))
+INTERVAL = int(setting("interval", "HEARTBEAT_INTERVAL", DEFAULT_INTERVAL))
+REPEAT = int(setting("repeat", "HEARTBEAT_REPEAT", DEFAULT_REPEAT))
+TELE = os.path.expanduser(str(setting("tele", "HEARTBEAT_TELE", DEFAULT_TELE)))
+TELE_AGENT = str(setting("tele_agent", "HEARTBEAT_TELE_AGENT", DEFAULT_TELE_AGENT))
+PIN_FILE = Path(os.path.expanduser(str(setting("pin", "HEARTBEAT_PIN", DEFAULT_PIN))))
+OC2 = os.path.expanduser(str(setting("oc2", "HEARTBEAT_OC2", DEFAULT_OC2)))
+BOX_SSH = str(setting("box_ssh", "HEARTBEAT_BOX_SSH", DEFAULT_BOX_SSH))
 
 
 def log(line: str) -> None:
