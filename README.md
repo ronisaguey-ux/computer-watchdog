@@ -115,6 +115,17 @@ Then the honest test: `sudo sysrq-trigger` a soft lockup, or `echo c >
 /proc/sysrq-trigger` on a throwaway VM, and confirm the machine comes back by
 itself.
 
+## Heartbeat configuration
+
+`heartbeat-send.py` and `heartbeat-watch.py` have no hardcoded deployment
+values either. Each setting is a named `DEFAULT_*` constant in the script and can
+be overridden by `$XDG_CONFIG_HOME/heartbeat/config.json` (or
+`$HEARTBEAT_CONFIG`) and then by the environment. `heartbeat/config.example.json`
+documents every key: the box name, the watcher ssh target and key, timeouts and
+attempts, the grace window, re-alert interval, the alert script and agent wake,
+and the ssh alias used to investigate a dead box. With no config file the
+defaults reproduce this deployment.
+
 ## Tuning
 
 Nothing about a deployment is hardcoded. Every value has a named `DEFAULT_*`
