@@ -4,8 +4,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-Environment=HEARTBEAT_NAME=hp-envy
-Environment=HEARTBEAT_GRACE=900
-Environment=HEARTBEAT_REPEAT=1800
+# Runtime settings come from ~/.config/heartbeat/config.json or the environment;
+# the script's DEFAULT_* constants are used when neither sets them.
 ExecStart=%h/.local/bin/heartbeat-watch.py
 TimeoutStartSec=300
