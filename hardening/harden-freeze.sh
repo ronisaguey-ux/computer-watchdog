@@ -1,18 +1,24 @@
 #!/bin/bash
-# harden-freeze.sh - root only. Turns a hard freeze into a 20-second reboot.
-# Idempotent: safe to run on every boot or every re-install.
+# harden-freeze.sh - root only. Makes a hard freeze end in a 20-second reboot
+# instead of a frozen screen, and makes sure the evidence survives next time.
 #
 #   sudo ./harden-freeze.sh
 #
-# Every layer writes a log line to /var/log/freeze-hardening.log.
+# Idempotent. Every run appends to /var/log/freeze-hardening.log.
 set -u
 LOG=/var/log/freeze-hardening.log
 touch "$LOG" 2>/dev/null; exec >>"$LOG" 2>&1
 echo "=== $(date -Is) harden start"
 if [ "$(id -u)" != "0" ]; then echo "must run as root"; exit 1; fi
 
+setcfg() {   # setcfg <file> <key> <value>  - replaces a commented or existing key
+  local f=$1 k=$2 v=$3
+  [ -f "$f" ] || : > "$f"
+  sed -i -E "s|^#?[[:space:]]*${k}=.*|${k}=${v}|" "$f"
+  grep -qE "^[[:space:]]*${k}=" "$f" || echo "${k}=${v}" >> "$f"
+}
+
 # --- 1. remote recovery path: SSH ------------------------------------------
-# Without this you cannot repair the box from another machine.
 DEBIAN_FRONTEND=noninteractive apt-get update -qq
 DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq openssh-server
 ssh-keygen -A >/dev/null 2>&1
@@ -23,8 +29,7 @@ systemctl enable ssh >/dev/null 2>&1
 systemctl restart ssh
 
 # --- 2. hardware watchdog ---------------------------------------------------
-# iTCO_wdt is the Intel chipset timer; softdog is a pure-software fallback
-# that still gives systemd something to kick.
+# iTCO_wdt is the Intel chipset timer; softdog is a pure-software fallback.
 rmmod softdog 2>/dev/null
 modprobe iTCO_wdt 2>/dev/null || modprobe iTCO_wdt force=1 2>/dev/null
 sleep 1
@@ -45,11 +50,6 @@ else
 fi
 
 # --- 3. systemd keeps the timer alive; a stalled PID1 = hardware reset ------
-setcfg() {
-  local f=$1 k=$2 v=$3
-  sed -i -E "s|^#?[[:space:]]*${k}=.*|${k}=${v}|" "$f"
-  grep -qE "^[[:space:]]*${k}=" "$f" || echo "${k}=${v}" >> "$f"
-}
 setcfg /etc/systemd/system.conf RuntimeWatchdogSec 20s
 setcfg /etc/systemd/system.conf RebootWatchdogSec 180s
 setcfg /etc/systemd/system.conf ShutdownWatchdogSec 10min
@@ -58,7 +58,31 @@ setcfg /etc/systemd/system.conf ShutdownWatchdogSec 10min
 setcfg /etc/systemd/user.conf DefaultTimeoutStopSec 30s
 setcfg /etc/systemd/user.conf DefaultTimeoutStartSec 60s
 
-# --- 5. kernel: stalled task / soft lockup => panic => auto reboot ---------
+# --- 5. journald: flush every second, keep it across boots ------------------
+# This is why the last freeze left no evidence: the default SyncIntervalSec is
+# five minutes, so the final seconds before the stall were never written.
+setcfg /etc/systemd/journald.conf Storage persistent
+setcfg /etc/systemd/journald.conf SyncIntervalSec 1s
+setcfg /etc/systemd/journald.conf SystemMaxUse 2G
+setcfg /etc/systemd/journald.conf RuntimeMaxUse 256M
+setcfg /etc/systemd/journald.conf RateLimitIntervalSec 30s
+setcfg /etc/systemd/journald.conf RateLimitBurst 10000
+
+# --- 6. zram: compressed swap in RAM, disk swap only as a last resort ------
+# The freeze was swap exhaustion: 11.9 GB of disk swap in use means every
+# allocation waited on the disk. zram keeps that traffic inside memory.
+DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq systemd-zram-generator
+cat > /etc/systemd/zram-generator.conf <<'EOF'
+[zram0]
+zram-size = min(ram / 2, 8192)
+compression-algorithm = zstd
+swap-priority = 100
+fs-type = swap
+EOF
+systemctl daemon-reload
+systemctl start systemd-zram-setup@zram0.service 2>/dev/null
+
+# --- 7. kernel: stalled task or soft lockup => panic => auto reboot ---------
 cat > /etc/sysctl.d/99-freeze-recovery.conf <<'EOF'
 kernel.panic = 10
 kernel.panic_on_oops = 1
@@ -70,26 +94,54 @@ kernel.softlockup_panic = 1
 kernel.nmi_watchdog = 1
 kernel.sysrq = 1
 vm.min_free_kbytes = 262144
+vm.swappiness = 100
+vm.vfs_cache_pressure = 50
+fs.inotify.max_user_watches = 524288
+fs.inotify.max_user_instances = 8192
 EOF
 sysctl --system >/dev/null 2>&1 || sysctl -p /etc/sysctl.d/99-freeze-recovery.conf
 
-# --- 6. oomd kills the hog inside the user slice before the box thrashes ---
+# --- 8. oomd kills the hog inside the user slice before the box thrashes ----
 install -d -m 755 /etc/systemd/system/user.slice.d
 printf '[Slice]\nManagedOOMMemoryPressure=kill\nManagedOOMMemoryPressureLimit=90%%\n' \
   > /etc/systemd/system/user.slice.d/oomd.conf
 systemctl enable --now systemd-oomd >/dev/null 2>&1
-systemctl daemon-reexec
 
-# --- 7. magic SysRq survives a dead session (Alt+SysRq+B, R E I S U B) ----
+# --- 9. protect the things you need to fix the box --------------------------
+protect() {   # protect <unit> <oom-score>
+  local unit=$1 score=$2 dir=/etc/systemd/system/${unit}.d
+  install -d -m 755 "$dir"
+  printf '[Service]\nOOMScoreAdjust=%s\n' "$score" > "$dir/oom-protect.conf"
+}
+protect sshd.service -900
+protect systemd-journald.service -800
+protect systemd-oomd.service -1000
+protect dbus.service -700
+
+# --- 10. wifi stability: the last freeze died during an AP roam ------------
+install -d -m 755 /etc/NetworkManager/conf.d
+printf '[connection]\nwifi.powersave = 2\n' > /etc/NetworkManager/conf.d/wifi-powersave-off.conf
+printf 'options iwlwifi power_save=0\n' > /etc/modprobe.d/iwlwifi-stability.conf
+
+# --- 11. magic SysRq survives a dead session (Alt+SysRq+B, R E I S U B) ----
 printf 'kernel.sysrq = 1\n' > /etc/sysctl.d/99-sysrq.conf
 sysctl -q -w kernel.sysrq=1
 
-# --- 8. verify -------------------------------------------------------------
+systemctl daemon-reexec
+systemctl restart systemd-journald
+systemctl restart NetworkManager 2>/dev/null
+systemctl reload-or-restart ssh
+
+# --- 12. verify -------------------------------------------------------------
 echo "--- verify"
 echo "module=$(cat /etc/modules-load.d/watchdog.conf 2>/dev/null)"
 echo "device=$(ls -l /dev/watchdog 2>&1)"
+systemctl show watchdog0.service -p RuntimeWatchdogUSec --value 2>/dev/null
 echo "runtime_watchdog=$(systemctl show -p RuntimeWatchdogUSec --value)"
 echo "ssh=$(systemctl is-active ssh) enabled=$(systemctl is-enabled ssh)"
-sysctl kernel.panic kernel.hung_task_panic kernel.hung_task_timeout_secs \
-       kernel.softlockup_panic kernel.sysrq vm.min_free_kbytes
+echo "zram=$(cat /sys/block/zram0/disksize 2>/dev/null) prio=$(cat /sys/block/zram0/queue/../swap_priority 2>/dev/null)"
+swapon --show=NAME,TYPE,SIZE,PRIO 2>/dev/null
+echo "journal_sync=$(grep -E '^SyncIntervalSec' /etc/systemd/journald.conf)"
+sysctl kernel.panic kernel.hung_task_panic kernel.softlockup_panic kernel.sysrq \
+       vm.swappiness vm.min_free_kbytes fs.inotify.max_user_watches
 echo "=== harden done $(date -Is)"
