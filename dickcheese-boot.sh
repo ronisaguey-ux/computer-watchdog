@@ -1,6 +1,6 @@
 #!/bin/bash
 # dickcheese-boot - runs once after the dickcheese reboot.
-# Verifies the upgrade actually landed, resumes the fleet, then wakes Gideon
+# Verifies the upgrade actually landed, resumes the fleet, then wakes the agent
 # with the evidence so he can double-check it and report to the owner.
 set -uo pipefail
 OWNER=${DICKCHEESE_OWNER:-roni-saguey}
@@ -41,6 +41,8 @@ log "verify kernel=$KERNEL chrome_pkg=$CHROME chrome_bin=$CHROME_BIN audit=${AUD
 
 # --- remote recovery path: can the watcher machine still get in? -----------
 ACER_HOST=${DICKCHEESE_ACER:-roni@192.168.86.27}
+# Agent (on this box) that receives the boot report.
+TELE_AGENT=${DICKCHEESE_TELE_AGENT:-gideon}
 SSHD=$(systemctl is-active ssh 2>/dev/null)
 SSHD_ENABLED=$(systemctl is-enabled ssh 2>/dev/null)
 PORT22=$(ss -ltn 2>/dev/null | awk '$4 ~ /:22$/ {c++} END {print c+0}')
@@ -99,7 +101,7 @@ REPORT=$(printf '%s\n' \
   "fleet resumed: $(asowner "$OWNER_HOME/.local/bin/pause" --list 2>/dev/null | tr '\n' ';' | cut -c1-160)")
 
 log "report: $REPORT"
-asowner "$OWNER_HOME/.local/bin/tele-send-agent" gideon "$REPORT" >> "$LOG" 2>&1
+asowner "$OWNER_HOME/.local/bin/tele-send-agent" "$TELE_AGENT" "$REPORT" >> "$LOG" 2>&1
 log "tele rc=$?"
 
 if [ -r "$PIN_FILE" ]; then
@@ -112,7 +114,7 @@ OWNER: dickcheese finished and the fleet is back up. Verify it properly and repo
     log "wake rc=$?"
   fi
 else
-  log "no pin file - could not wake Gideon"
+  log "no pin file - could not wake $TELE_AGENT"
 fi
 
 rm -f "$STATE/pending"
