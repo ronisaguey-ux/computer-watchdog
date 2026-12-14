@@ -130,6 +130,13 @@ POLL = num("poll_seconds", "POLL_SECONDS", 5)
 HYSTERESIS = num("resume_margin", "RESUME_MARGIN", 5)
 RESUME_AFTER = num("resume_after", "RESUME_AFTER", 30)
 MAX_PAUSE = integer("max_pause", "MAX_PAUSE", 25)
+# New-process queue (owner, 2026-12-14): once RAM/CPU is at its limit, a process that did not
+# exist at the previous poll is held at the door and released with everything else when the box
+# calms down. Holding a process instead of pausing a running one is cheaper: it never interrupts
+# work the owner is using, it just stops new work from making the spike worse.
+QUEUE_NEW = str(_env("queue_new_processes", "QUEUE_NEW_PROCESSES", "1")) not in ("0", "false", "False")
+QUEUE_MAX = integer("queue_max", "QUEUE_MAX", 15)
+QUEUE_HOLD_MAX = num("queue_hold_max", "QUEUE_HOLD_MAX", 900)  # never hold one process longer than this
 ALERT_RAM = num("alert_ram_pct", "ALERT_RAM_PCT", 80)
 ALERT_CPU = num("alert_cpu_pct", "ALERT_CPU_PCT", 80)
 ALERT_PSI = num("alert_psi", "ALERT_PSI", 25)
@@ -220,6 +227,17 @@ TIER3_ARGS = re.compile(
 TIER2_ARGS = re.compile(
     r"(-browser\.service|browser-profile|opencode2 --server|-poller|hunt_loop|autotick|"
     r"scrape_x\.js|run\.py|x_leadgen)"
+)
+
+
+# A held supervisor would hang the transaction that spawned it instead of shedding load, and a
+# stopped shell or desktop helper is a frozen window, not a saved megabyte. Only real work queues.
+QUEUE_SKIP = re.compile(
+    r"^(systemd|systemd-.*|sd-.*|dbus-.*|dbus-daemon|dbus-broker|kwin.*|plasmashell|Xwayland|"
+    r"xwayland|ksmserver|kded[0-9]*|kglobalaccel[0-9]*|kaccess|xsettingsd|xdg-.*|gdbus|at-spi.*|"
+    r"polkitd|ssh|sshd|login|bash|sh|dash|zsh|tmux(: server)?|grep|rg|sed|awk|cat|head|tail|ls|"
+    r"cp|mv|rm|mkdir|chmod|uname|date|sleep|timeout|nice|ionice|flock|box-watchdog|tele-poller|"
+    r"opencode-pty|sccache|serena|chrome_crashpad.*)$"
 )
 
 
@@ -420,6 +438,102 @@ def pause_proc(item: dict, dry: bool) -> bool:
     return True
 
 
+_known_pids: set[int] = set()
+_queued: dict[int, float] = {}
+_queue_baselined = False
+
+
+def refresh_known_pids() -> set[int]:
+    """Snapshot every pid alive now; a pid absent from the previous snapshot is new."""
+    global _known_pids, _queue_baselined
+    current = {int(e) for e in os.listdir("/proc") if e.isdigit()}
+    previous = set() if not _queue_baselined else _known_pids
+    _known_pids = current
+    _queue_baselined = True
+    return previous
+
+
+def queue_new_processes(protect: set[int], paused: list[dict], dry: bool = False) -> list[dict]:
+    """Hold every process spawned while the box is over its limit, until load drops."""
+    held: list[dict] = []
+    if not QUEUE_NEW or not _queue_baselined:
+        return held
+    me = os.getuid()
+    paused_pids = {p["pid"] for p in paused}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == 1 or pid in protect or pid in paused_pids or pid in _queued:
+            continue
+        if pid in _known_pids:  # existed before the overload: not ours to hold
+            continue
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != me:
+                continue
+        except OSError:
+            continue
+        info = proc_info(pid)
+        if not info:
+            continue
+        comm, cmdline, rss_kb, starttime = info
+        if not cmdline or QUEUE_SKIP.match(comm):
+            continue
+        tier = tier_of(comm, cmdline)
+        if tier == 0:
+            continue
+        if len(paused) + len(held) >= MAX_PAUSE + QUEUE_MAX:
+            log(f"queue full ({MAX_PAUSE}+{QUEUE_MAX}) — pid={pid} left running")
+            continue
+        item = {
+            "pid": pid,
+            "comm": comm,
+            "cmdline": cmdline[:160],
+            "rss_kb": rss_kb,
+            "starttime": starttime,
+            "tier": tier,
+            "queued": True,
+        }
+        if dry:
+            log(f"DRY would hold new pid={pid} tier={tier} {comm}")
+            held.append(item)
+            continue
+        try:
+            os.kill(pid, signal.SIGSTOP)
+        except OSError as exc:
+            log(f"hold failed pid={pid} {exc}")
+            continue
+        item["paused_at"] = time.time()
+        _queued[pid] = item["paused_at"]
+        held.append(item)
+        log(f"held new pid={pid} tier={tier} {comm} :: {cmdline[:100]}")
+    return held
+
+
+def release_old_queues(paused: list[dict], dry: bool = False) -> int:
+    """Release a held process that has waited QUEUE_HOLD_MAX, so the queue can never wedge."""
+    if not _queued:
+        return 0
+    now = time.time()
+    released = 0
+    for item in list(paused):
+        if not item.get("queued"):
+            continue
+        if now - float(_queued.get(item["pid"], now)) < QUEUE_HOLD_MAX:
+            continue
+        if not dry and still_same(item["pid"], item["starttime"]):
+            try:
+                os.kill(item["pid"], signal.SIGCONT)
+                _recent_resume[item["pid"]] = now
+            except OSError:
+                pass
+        paused.remove(item)
+        _queued.pop(item["pid"], None)
+        released += 1
+        log(f"released pid={item['pid']} after {QUEUE_HOLD_MAX:.0f}s in the queue (load still high)")
+    return released
+
+
 def resume_all(dry: bool = False) -> int:
     items = load_paused()
     resumed = 0
@@ -438,6 +552,7 @@ def resume_all(dry: bool = False) -> int:
         except OSError:
             pass
     save_paused([])
+    _queued.clear()
     return resumed
 
 
@@ -773,6 +888,7 @@ def main() -> int:
             dedupe_tabs(args.dry_run)
         over, detail, ram_now, cpu_now = evaluate(args.dry_run)
         paused = load_paused()
+        refresh_known_pids()
 
         if ram_now >= ALERT_RAM or cpu_now >= ALERT_CPU:
             _, used_now, avail_now = mem_state()
@@ -795,7 +911,20 @@ def main() -> int:
             over = False
         if over:
             calm_since = None
-            if len(paused) >= MAX_PAUSE:
+            # New work meets the queue first: holding a process at the door is cheaper than
+            # pausing something already running that the owner is using.
+            freshly_held = queue_new_processes(protect, paused, args.dry_run)
+            if freshly_held:
+                if not args.dry_run:
+                    paused.extend(freshly_held)
+                    save_paused(paused)
+                log(f"queued {len(freshly_held)} new process(es) until load drops "
+                    f"(held now {len(paused)}) over ({detail})")
+            if release_old_queues(paused, args.dry_run) and not args.dry_run:
+                save_paused(paused)
+            if len(paused) >= MAX_PAUSE + QUEUE_MAX:
+                log(f"over ({detail}) — pause set full ({len(paused)} held), not pausing more")
+            elif len(paused) >= MAX_PAUSE:
                 # Holding a full set of light pauses while the box is still pinned is useless.
                 # Rotate: release the lightest paused few and take the heaviest live candidates.
                 picks = sort_candidates(candidates(protect), cpu_now >= CPU_PCT)
@@ -810,6 +939,8 @@ def main() -> int:
                         except OSError:
                             pass
                         paused.remove(it)
+                    for it in released:
+                        _queued.pop(it["pid"], None)
                     save_paused(paused)
                     log(f"rotated out {len(released)} light pauses to reach heavier candidates")
                 else:
@@ -837,7 +968,15 @@ def main() -> int:
                 if added:
                     alert_paused(added, len(paused), detail, args.dry_run)
         else:
-            if paused:
+            # A suppression above ("not pausing") sets over=False while the box is still at its
+            # limit. Resuming into that is the pause/resume thrash that pins the box: the same
+            # light processes come back, RAM climbs again, and nothing is ever really calm.
+            # Only a genuinely calm box (both measurements under the limits) may resume.
+            if paused and (ram_now >= RAM_PCT or cpu_now >= CPU_PCT):
+                if calm_since is not None:
+                    calm_since = None
+                    log(f"still at limit ({detail}) — not resuming {len(paused)} held")
+            elif paused:
                 if calm_since is None:
                     calm_since = time.time()
                     log(f"calm again ({detail}) — waiting {RESUME_AFTER:.0f}s before resuming {len(paused)}")

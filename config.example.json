@@ -12,6 +12,9 @@
   "resume_margin": 5,
   "resume_after": 30,
   "max_pause": 25,
+  "queue_new_processes": true,
+  "queue_max": 15,
+  "queue_hold_max": 900,
 
   "alert_ram_pct": 80,
   "alert_cpu_pct": 80,
