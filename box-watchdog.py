@@ -385,6 +385,11 @@ def tier_of(comm: str, cmdline: str) -> int:
         return 0
     if any(sid in text for sid in GUARD_SIDS):
         return 0
+    # A visible tab's renderer/GPU/broker is the browser the owner is looking at (owner, 2026-12-13:
+    # "computer is still slow and freezing especially browsers"). Pausing one turns a usable tab into
+    # a dead rectangle, and it frees less than it costs. Headless/playwright renders stay pausable.
+    if "--type=" in text and "--headless" not in text:
+        return 0
     if TIER3_ARGS.search(text):
         return 3
     if TIER2_ARGS.search(text):
