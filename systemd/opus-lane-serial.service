@@ -1,0 +1,13 @@
+[Unit]
+Description=Serialise rust-graph opus lane builds (one compiler set at a time)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/home/roni-saguey/.local/bin/opus-lane-serial
+Restart=always
+RestartSec=10
+Nice=5
+
+[Install]
+WantedBy=default.target
