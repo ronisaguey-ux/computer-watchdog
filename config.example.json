@@ -15,6 +15,9 @@
   "queue_new_processes": true,
   "queue_max": 15,
   "queue_hold_max": 900,
+  "queue_release_gap": 15,
+  "queue_soft_ram_pct": 72,
+  "queue_soft_cpu_pct": 80,
 
   "alert_ram_pct": 80,
   "alert_cpu_pct": 80,
