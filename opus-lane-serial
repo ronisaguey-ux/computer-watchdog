@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# opus-lane-serial — allow exactly one rust-graph build lane to run at a time.
+#
+# The freeze of 2026-12-13 was three Claude lanes each running `cargo test -j 2 --features
+# "deep parser"`: six rustc at ~1.7 GB, ~10 GB resident on a 15.7 GB box. Pausing rustc does not
+# free that memory, so the guard cannot fix it by SIGSTOPping compilers — the lanes have to take
+# turns. This keeps at most one lane's build alive: the others' Claude processes get SIGSTOPped
+# (which stops them from starting another build) and are released in priority order once the
+# running build is gone.
+#
+#   opus-lane-serial [--once] [--dry-run] [--order php,js,py]
+set -uo pipefail
+STATE=/home/roni-saguey/.local/state/opus-lane-serial
+LANESTATE=/tmp/opencode/opus-lane
+WORKTREES=/home/roni/Roni_workspace/projects/rust-graph/worktrees
+ORDER=${ORDER:-php,js,py}
+ONCE=0; DRY=0
+for a in "$@"; do
+  case "$a" in
+    --once) ONCE=1 ;;
+    --dry-run) DRY=1 ;;
+    --order) shift ;;
+    --order=*) ORDER=${a#--order=} ;;
+  esac
+done
+mkdir -p "$STATE"
+
+log() { printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$*" >> "$STATE/serial.log"; }
+say() { [ "$DRY" = 1 ] && log "DRY $*" || { log "$*"; eval "$1"; }; }
+
+lane_pid() {  # lane_pid <lang> -> the claude pid from the pid files
+  local l=$1 f
+  for f in "$LANESTATE/$l"-*.pid; do
+    [ -e "$f" ] || continue
+    local p; p=$(cat "$f")
+    kill -0 "$p" 2>/dev/null && { echo "$p"; return 0; }
+  done
+  return 1
+}
+
+lane_worktree() { echo "$WORKTREES/rg-opus-$1"; }
+
+lane_building() {  # lane_building <lang> -> 0 if any cargo/rustc lives in that worktree
+  local wt; wt=$(lane_worktree "$1")
+  local p cwd
+  for p in $(pgrep -x rustc) $(pgrep -x cargo); do
+    cwd=$(readlink "/proc/$p/cwd" 2>/dev/null) || continue
+    [ "$cwd" = "$wt" ] && return 0
+  done
+  return 1
+}
+
+lane_stopped() { [ "$(ps -o stat= -p "$1" 2>/dev/null | cut -c1)" = T ]; }
+
+STOPFILE=$STATE/stopped          # one claude pid per line, most recently stopped last
+touch "$STOPFILE"
+
+# 1. Any lane currently building?
+active=()
+for l in ${ORDER//,/ }; do
+  lane_building "$l" && active+=("$l")
+done
+
+# 2. If two or more build at once, keep the first in priority order and freeze the rest.
+if [ "${#active[@]}" -gt 1 ]; then
+  keep=${active[0]}
+  for l in "${active[@]:1}"; do
+    p=$(lane_pid "$l") || continue
+    if ! lane_stopped "$p"; then
+      if [ "$DRY" = 1 ]; then log "DRY stop lane=$l pid=$p (build conflict with $keep)"
+      else kill -STOP "$p" && log "stop lane=$l pid=$p (build conflict with $keep)"; fi
+      grep -qx "$p" "$STOPFILE" || echo "$p" >> "$STOPFILE"
+    fi
+  done
+  [ "$ONCE" = 1 ] && exit 0 && true
+  [ "$ONCE" = 1 ] && exit 0
+fi
+
+# 3. Nothing building: release exactly one frozen lane, in priority order.
+if [ "${#active[@]}" -eq 0 ]; then
+  released=0
+  while read -r p && [ -n "${p:-}" ]; do
+    if kill -0 "$p" 2>/dev/null; then
+      if [ "$DRY" = 1 ]; then log "DRY release pid=$p"
+      else kill -CONT "$p" && log "release pid=$p"; fi
+      grep -vx "$p" "$STOPFILE" > "$STOPFILE.tmp" && mv "$STOPFILE.tmp" "$STOPFILE"
+      released=1
+      break
+    fi
+    grep -vx "$p" "$STOPFILE" > "$STOPFILE.tmp" && mv "$STOPFILE.tmp" "$STOPFILE"
+  done < "$STOPFILE"
+  [ "$released" = 1 ] && exit 0
+fi
+
+[ "$ONCE" = 1 ] && exit 0
+while :; do
+  "$0" --once || true
+  sleep 15
+done
