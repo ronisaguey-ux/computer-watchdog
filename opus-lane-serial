@@ -70,6 +70,26 @@ drop_stopped_entry() {
   awk -v p="$pid" '$1 != p' "$STOPFILE" > "$tmp" && mv "$tmp" "$STOPFILE"
 }
 
+# Every descendant of a pid, breadth-first out of a single ps snapshot. Freezing only the lane's
+# claude process is not enough: the cargo/rustc it already spawned keeps running (and keeps
+# allocating) as an orphan of a stopped parent, so the build tree is frozen/deferred as a set.
+tree_pids() {
+  local root=$1
+  ps -eo pid=,ppid= | awk -v root="$root" '
+    { parent[$1]=$2; kids[$2]=kids[$2] " " $1 }
+    END {
+      n=split(kids[root], q, " "); print root
+      for (i=1; i<=n; i++) {
+        print q[i]
+        m=split(kids[q[i]], r, " ")
+        for (j=1; j<=m; j++) q[++n]=r[j]
+      }
+    }'
+}
+
+freeze_tree() { local t; for t in $(tree_pids "$1"); do kill -STOP "$t" 2>/dev/null; done; }
+thaw_tree()   { local t; for t in $(tree_pids "$1"); do kill -CONT "$t" 2>/dev/null; done; }
+
 run_once() {
   local active=() l p keep
   for l in ${ORDER//,/ }; do
@@ -80,11 +100,10 @@ run_once() {
     keep=${active[0]}
     for l in "${active[@]:1}"; do
       p=$(lane_pid "$l") || continue
-      lane_stopped "$p" && continue
       if [ "$DRY" = 1 ]; then
-        log "DRY stop lane=$l pid=$p (builds alongside $keep)"
+        log "DRY freeze lane=$l pid=$p tree (builds alongside $keep)"
       else
-        kill -STOP "$p" && log "stop lane=$l pid=$p (builds alongside $keep)"
+        freeze_tree "$p" && log "freeze lane=$l pid=$p tree (builds alongside $keep)"
       fi
       awk -v p="$p" '$1 != p' "$STOPFILE" > "$STOPFILE.tmp" && mv "$STOPFILE.tmp" "$STOPFILE"
       echo "$p" >> "$STOPFILE"
@@ -94,14 +113,14 @@ run_once() {
 
   [ "${#active[@]}" -ge 1 ] && return 0
 
-  # No build anywhere: release exactly one frozen lane, oldest stop first.
+  # No build anywhere: release exactly one frozen lane tree, oldest stop first.
   while read -r p; do
     [ -n "${p:-}" ] || continue
     if ! kill -0 "$p" 2>/dev/null; then drop_stopped_entry "$p"; continue; fi
     if [ "$DRY" = 1 ]; then
-      log "DRY release pid=$p"
+      log "DRY release pid=$p tree"
     else
-      kill -CONT "$p" 2>/dev/null && log "release pid=$p"
+      thaw_tree "$p" && log "release pid=$p tree"
     fi
     drop_stopped_entry "$p"
     return 0
