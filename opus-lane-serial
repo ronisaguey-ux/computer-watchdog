@@ -90,41 +90,83 @@ tree_pids() {
 freeze_tree() { local t; for t in $(tree_pids "$1"); do kill -STOP "$t" 2>/dev/null; done; }
 thaw_tree()   { local t; for t in $(tree_pids "$1"); do kill -CONT "$t" 2>/dev/null; done; }
 
+# Builds are time-sliced, not held forever: a lane that owns the only build for SLICE seconds gives
+# it up (its tree is frozen mid-build, resumable) and the next lane in ORDER is thawed. Without this
+# the first lane to compile starves the other two for as long as it keeps rebuilding.
+CURSORFILE=$STATE/cursor
+SLICEFILE=$STATE/slice_start
+SLICE=${SLICE:-420}
+
+lane_at() { echo "${ORDER//,/ }" | awk -v i="$1" '{print $i}'; }
+lane_index() {
+  echo "${ORDER//,/ }" | awk -v want="$1" '{for (i=1;i<=NF;i++) if ($i==want) {print i; exit}}'
+}
+next_lane() {
+  local n total cur
+  total=$(echo "${ORDER//,/ }" | wc -w)
+  cur=$(lane_index "$1"); [ -n "$cur" ] || cur=0
+  n=$(( cur % total + 1 ))
+  lane_at "$n"
+}
+
+set_cursor() { if [ "$DRY" = 1 ]; then log "DRY cursor=$1"; else echo "$1" > "$CURSORFILE"; date +%s > "$SLICEFILE"; fi; }
+cursor() { cat "$CURSORFILE" 2>/dev/null || echo "$(lane_at 1)"; }
+slice_age() { local s; s=$(cat "$SLICEFILE" 2>/dev/null) || { echo 0; return; }; echo $(( $(date +%s) - s )); }
+
+freeze_lane() {  # freeze_lane <lang> <reason>
+  local p; p=$(lane_pid "$1") || return 1
+  if [ "$DRY" = 1 ]; then log "DRY freeze lane=$1 pid=$p tree ($2)"
+  else freeze_tree "$p" && log "freeze lane=$1 pid=$p tree ($2)"; fi
+  awk -v p="$p" '$1 != p' "$STOPFILE" > "$STOPFILE.tmp" && mv "$STOPFILE.tmp" "$STOPFILE"
+  echo "$p" >> "$STOPFILE"
+}
+
+thaw_lane() {  # thaw_lane <lang>
+  local p; p=$(lane_pid "$1") || return 1
+  if [ "$DRY" = 1 ]; then log "DRY thaw lane=$1 pid=$p tree"
+  else thaw_tree "$p" && log "thaw lane=$1 pid=$p tree"; fi
+  drop_stopped_entry "$p"
+}
+
 run_once() {
-  local active=() l p keep
+  local active=() l p keep cur
   for l in ${ORDER//,/ }; do
     lane_building "$l" && active+=("$l")
   done
 
+  # Two or more lanes compiling: the one holding the cursor keeps it, the rest are frozen.
   if [ "${#active[@]}" -gt 1 ]; then
+    cur=$(cursor)
     keep=${active[0]}
-    for l in "${active[@]:1}"; do
-      p=$(lane_pid "$l") || continue
-      if [ "$DRY" = 1 ]; then
-        log "DRY freeze lane=$l pid=$p tree (builds alongside $keep)"
-      else
-        freeze_tree "$p" && log "freeze lane=$l pid=$p tree (builds alongside $keep)"
-      fi
-      awk -v p="$p" '$1 != p' "$STOPFILE" > "$STOPFILE.tmp" && mv "$STOPFILE.tmp" "$STOPFILE"
-      echo "$p" >> "$STOPFILE"
+    for l in "${active[@]}"; do [ "$l" = "$cur" ] && keep=$l; done
+    for l in "${active[@]}"; do
+      [ "$l" = "$keep" ] && continue
+      freeze_lane "$l" "builds alongside $keep"
     done
+    [ "$keep" != "$(cursor)" ] && set_cursor "$keep"
     return 0
   fi
 
-  [ "${#active[@]}" -ge 1 ] && return 0
-
-  # No build anywhere: release exactly one frozen lane tree, oldest stop first.
-  while read -r p; do
-    [ -n "${p:-}" ] || continue
-    if ! kill -0 "$p" 2>/dev/null; then drop_stopped_entry "$p"; continue; fi
-    if [ "$DRY" = 1 ]; then
-      log "DRY release pid=$p tree"
-    else
-      thaw_tree "$p" && log "release pid=$p tree"
+  # Exactly one lane compiling: rotate it out once its slice is spent.
+  if [ "${#active[@]}" -eq 1 ]; then
+    l=${active[0]}
+    [ "$l" = "$(cursor)" ] || set_cursor "$l"
+    if [ "$(slice_age)" -ge "$SLICE" ]; then
+      freeze_lane "$l" "slice of ${SLICE}s spent"
+      cur=$(next_lane "$l")
+      set_cursor "$cur"
+      thaw_lane "$cur"
+      log "rotate $l -> $cur"
     fi
-    drop_stopped_entry "$p"
     return 0
-  done < "$STOPFILE"
+  fi
+
+  # Nothing compiling anywhere: wake exactly one frozen lane, the cursor's, and start its slice.
+  cur=$(cursor)
+  if [ -s "$STOPFILE" ]; then
+    p=$(lane_pid "$cur") || p=""
+    if [ -n "$p" ]; then set_cursor "$cur"; thaw_lane "$cur"; return 0; fi
+  fi
   return 0
 }
 
