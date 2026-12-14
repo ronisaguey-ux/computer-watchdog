@@ -248,6 +248,23 @@ QUEUE_SKIP = re.compile(
     r"opencode-pty|sccache|serena|chrome_crashpad.*)$"
 )
 
+# A browser is never queued. Holding a chrome broker or a renderer at process birth is exactly
+# what makes tabs look frozen, and a paused browser frees far less than the confusion costs.
+BROWSER_SKIP = re.compile(
+    r"^(chrome|chromium|chromium-browser|google-chrome.*|firefox.*|brave.*|msedge.*|"
+    r"electron.*|chromedriver)$"
+)
+
+# Never hold the machinery that keeps the machine manageable: the wake/tele control plane, the
+# agent controllers, the guard scripts, and the shell wrappers agents run their own tool calls
+# through. Queueing those deadlocks the thing that would release the queue.
+NEVER_HOLD = re.compile(
+    r"(?:^|/)(esc-guard|agent-stop|agent-pause\.py|agent-diaries|agent-status|oc_send(\.js)?|oc2|"
+    r"wake-condom|session-bg|tele-report|tele-send-[a-z]+|tele-send-agent|tele_poller\.py|"
+    r"tele_own_mcp\.py|tele-history|token-condom|box-watchdog|stack_ctl\.py|stack-sync\.sh|"
+    r"swap-autoreset|night-loop|branch-watch|memcondom|memory-condom)(?=[\s/]|$)"
+)
+
 
 def log(msg: str) -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -549,7 +566,9 @@ def queue_new_processes(protect: set[int], paused: list[dict], dry: bool = False
         if not info:
             continue
         comm, cmdline, rss_kb, starttime = info
-        if not cmdline or QUEUE_SKIP.match(comm) or rss_kb < MIN_RSS:
+        if not cmdline or rss_kb < MIN_RSS:
+            continue
+        if QUEUE_SKIP.match(comm) or BROWSER_SKIP.match(comm) or NEVER_HOLD.search(cmdline):
             continue
         tier = tier_of(comm, cmdline)
         if tier == 0:
