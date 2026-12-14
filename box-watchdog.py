@@ -30,6 +30,7 @@ import argparse
 import json
 import os
 import re
+import sqlite3
 import signal
 import subprocess
 import urllib.request
@@ -137,6 +138,13 @@ MAX_PAUSE = integer("max_pause", "MAX_PAUSE", 25)
 QUEUE_NEW = str(_env("queue_new_processes", "QUEUE_NEW_PROCESSES", "1")) not in ("0", "false", "False")
 QUEUE_MAX = integer("queue_max", "QUEUE_MAX", 15)
 QUEUE_HOLD_MAX = num("queue_hold_max", "QUEUE_HOLD_MAX", 900)  # never hold one process longer than this
+# The queue is a real ledger (sqlite, stdlib) so every held process survives a restart with its
+# priority, and release is serial: one process per gap, re-measured between each, so the box never
+# takes a burst back all at once. Soft thresholds are where "load has softened" begins.
+QUEUE_DB = STATE_DIR / "queue.db"
+QUEUE_RELEASE_GAP = num("queue_release_gap", "QUEUE_RELEASE_GAP", 15)
+QUEUE_SOFT_RAM = num("queue_soft_ram_pct", "QUEUE_SOFT_RAM_PCT", 72)
+QUEUE_SOFT_CPU = num("queue_soft_cpu_pct", "QUEUE_SOFT_CPU_PCT", 80)
 ALERT_RAM = num("alert_ram_pct", "ALERT_RAM_PCT", 80)
 ALERT_CPU = num("alert_cpu_pct", "ALERT_CPU_PCT", 80)
 ALERT_PSI = num("alert_psi", "ALERT_PSI", 25)
@@ -439,22 +447,86 @@ def pause_proc(item: dict, dry: bool) -> bool:
 
 
 _known_pids: set[int] = set()
-_queued: dict[int, float] = {}
+_previous_pids: set[int] = set()
 _queue_baselined = False
+_last_release = 0.0
 
 
 def refresh_known_pids() -> set[int]:
-    """Snapshot every pid alive now; a pid absent from the previous snapshot is new."""
-    global _known_pids, _queue_baselined
+    """Snapshot every pid alive now; the snapshot from the previous poll is what "new" means.
+
+    The comparison must be against the PREVIOUS tick, not this one: refreshing first and then
+    asking "is it new?" would find every process that appeared since the last poll already known.
+    """
+    global _known_pids, _previous_pids, _queue_baselined
     current = {int(e) for e in os.listdir("/proc") if e.isdigit()}
-    previous = set() if not _queue_baselined else _known_pids
+    _previous_pids = _known_pids if _queue_baselined else set()
     _known_pids = current
     _queue_baselined = True
-    return previous
+    return _previous_pids
+
+
+def queue_db() -> sqlite3.Connection:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(QUEUE_DB), timeout=10)
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS queued ("
+        " pid INTEGER PRIMARY KEY, starttime INTEGER, comm TEXT, cmdline TEXT,"
+        " tier INTEGER, priority INTEGER, rss_kb INTEGER,"
+        " enqueued REAL, released REAL, state TEXT)"
+    )
+    con.commit()
+    return con
+
+
+def queue_record_hold(item: dict) -> None:
+    try:
+        con = queue_db()
+        con.execute(
+            "INSERT OR REPLACE INTO queued (pid, starttime, comm, cmdline, tier, priority,"
+            " rss_kb, enqueued, released, state) VALUES (?,?,?,?,?,?,?,?,NULL,'held')",
+            (item["pid"], item["starttime"], item["comm"], item["cmdline"], item["tier"],
+             item["priority"], item["rss_kb"], item["paused_at"]),
+        )
+        con.commit()
+        con.close()
+    except sqlite3.Error as exc:
+        log(f"queue db write failed: {exc}")
+
+
+def queue_record_release(item: dict, state: str) -> None:
+    try:
+        con = queue_db()
+        con.execute("UPDATE queued SET released=?, state=? WHERE pid=?",
+                    (time.time(), state, item["pid"]))
+        con.commit()
+        con.close()
+    except sqlite3.Error:
+        pass
+
+
+def queue_db_sweep() -> None:
+    """Mark held rows whose process no longer exists, so the db never lies about the queue."""
+    try:
+        con = queue_db()
+        rows = con.execute("SELECT pid FROM queued WHERE state='held'").fetchall()
+        for (pid,) in rows:
+            if not Path(f"/proc/{pid}").exists():
+                con.execute("UPDATE queued SET state='gone', released=? WHERE pid=?", (time.time(), pid))
+        con.commit()
+        con.close()
+    except sqlite3.Error:
+        pass
+
+
+def queue_priority(tier: int, rss_kb: int) -> int:
+    """Lower number runs first: important work (tier 1) before disposable (tier 3),
+    and inside a tier the lighter process, so a release never lands as a burst."""
+    return int(tier) * 10_000_000 + min(int(rss_kb), 4_000_000)
 
 
 def queue_new_processes(protect: set[int], paused: list[dict], dry: bool = False) -> list[dict]:
-    """Hold every process spawned while the box is over its limit, until load drops."""
+    """Hold every process spawned while the box is over its limit, until load softens."""
     held: list[dict] = []
     if not QUEUE_NEW or not _queue_baselined:
         return held
@@ -464,9 +536,9 @@ def queue_new_processes(protect: set[int], paused: list[dict], dry: bool = False
         if not entry.isdigit():
             continue
         pid = int(entry)
-        if pid == 1 or pid in protect or pid in paused_pids or pid in _queued:
+        if pid == 1 or pid in protect or pid in paused_pids:
             continue
-        if pid in _known_pids:  # existed before the overload: not ours to hold
+        if pid in _previous_pids:  # existed before the overload: not ours to hold
             continue
         try:
             if os.stat(f"/proc/{pid}").st_uid != me:
@@ -477,7 +549,7 @@ def queue_new_processes(protect: set[int], paused: list[dict], dry: bool = False
         if not info:
             continue
         comm, cmdline, rss_kb, starttime = info
-        if not cmdline or QUEUE_SKIP.match(comm):
+        if not cmdline or QUEUE_SKIP.match(comm) or rss_kb < MIN_RSS:
             continue
         tier = tier_of(comm, cmdline)
         if tier == 0:
@@ -492,10 +564,11 @@ def queue_new_processes(protect: set[int], paused: list[dict], dry: bool = False
             "rss_kb": rss_kb,
             "starttime": starttime,
             "tier": tier,
+            "priority": queue_priority(tier, rss_kb),
             "queued": True,
         }
         if dry:
-            log(f"DRY would hold new pid={pid} tier={tier} {comm}")
+            log(f"DRY would hold new pid={pid} tier={tier} priority={item['priority']} {comm}")
             held.append(item)
             continue
         try:
@@ -504,22 +577,58 @@ def queue_new_processes(protect: set[int], paused: list[dict], dry: bool = False
             log(f"hold failed pid={pid} {exc}")
             continue
         item["paused_at"] = time.time()
-        _queued[pid] = item["paused_at"]
         held.append(item)
-        log(f"held new pid={pid} tier={tier} {comm} :: {cmdline[:100]}")
+        queue_record_hold(item)
+        log(f"held new pid={pid} tier={tier} priority={item['priority']} {comm} :: {cmdline[:100]}")
     return held
 
 
+def _queued_items(paused: list[dict]) -> list[dict]:
+    return [p for p in paused if p.get("queued")]
+
+
+def release_next_queued(paused: list[dict], ram_now: float, cpu_now: float,
+                        dry: bool = False) -> dict | None:
+    """Release exactly one queued process, highest priority first, once load has softened.
+
+    Serial on purpose: the box is measured again between each release (QUEUE_RELEASE_GAP), so a
+    queue of fifteen builds comes back one at a time instead of as one spike that re-freezes it.
+    """
+    global _last_release
+    queued = _queued_items(paused)
+    if not queued:
+        return None
+    if ram_now >= QUEUE_SOFT_RAM or cpu_now >= QUEUE_SOFT_CPU:
+        return None
+    if time.time() - _last_release < QUEUE_RELEASE_GAP:
+        return None
+    item = sorted(queued, key=lambda p: p.get("priority", queue_priority(p["tier"], p["rss_kb"])))[0]
+    if dry:
+        log(f"DRY would release pid={item['pid']} tier={item['tier']} priority={item.get('priority')}")
+        return item
+    alive = still_same(item["pid"], item["starttime"])
+    if alive:
+        try:
+            os.kill(item["pid"], signal.SIGCONT)
+            _recent_resume[item["pid"]] = time.time()
+        except OSError:
+            alive = False
+    paused.remove(item)
+    _last_release = time.time()
+    queue_record_release(item, "released" if alive else "gone")
+    log(f"queue: released pid={item['pid']} {item['comm']} (priority={item.get('priority')}) "
+        f"ram={ram_now:.1f}% cpu={cpu_now:.1f}% — {len(_queued_items(paused))} still queued")
+    return item
+
+
 def release_old_queues(paused: list[dict], dry: bool = False) -> int:
-    """Release a held process that has waited QUEUE_HOLD_MAX, so the queue can never wedge."""
-    if not _queued:
-        return 0
+    """Release a process that has waited QUEUE_HOLD_MAX, so the queue can never wedge."""
     now = time.time()
     released = 0
     for item in list(paused):
         if not item.get("queued"):
             continue
-        if now - float(_queued.get(item["pid"], now)) < QUEUE_HOLD_MAX:
+        if now - float(item.get("paused_at") or now) < QUEUE_HOLD_MAX:
             continue
         if not dry and still_same(item["pid"], item["starttime"]):
             try:
@@ -528,7 +637,7 @@ def release_old_queues(paused: list[dict], dry: bool = False) -> int:
             except OSError:
                 pass
         paused.remove(item)
-        _queued.pop(item["pid"], None)
+        queue_record_release(item, "expired")
         released += 1
         log(f"released pid={item['pid']} after {QUEUE_HOLD_MAX:.0f}s in the queue (load still high)")
     return released
@@ -537,7 +646,11 @@ def release_old_queues(paused: list[dict], dry: bool = False) -> int:
 def resume_all(dry: bool = False) -> int:
     items = load_paused()
     resumed = 0
+    keep = []
     for item in reversed(items):
+        if item.get("queued"):  # queued work leaves serially via release_next_queued
+            keep.append(item)
+            continue
         if not still_same(item["pid"], item["starttime"]):
             continue
         if dry:
@@ -551,10 +664,8 @@ def resume_all(dry: bool = False) -> int:
             resumed += 1
         except OSError:
             pass
-    save_paused([])
-    _queued.clear()
+    save_paused(list(reversed(keep)))
     return resumed
-
 
 _last_alert = 0.0
 _cpu_hot = 0
@@ -878,6 +989,7 @@ def main() -> int:
         return 0
 
     threading.Thread(target=remote_disk_loop, args=(args.dry_run,), daemon=True).start()
+    queue_db_sweep()
 
     calm_since: float | None = None
     last_report = 0.0
@@ -939,8 +1051,6 @@ def main() -> int:
                         except OSError:
                             pass
                         paused.remove(it)
-                    for it in released:
-                        _queued.pop(it["pid"], None)
                     save_paused(paused)
                     log(f"rotated out {len(released)} light pauses to reach heavier candidates")
                 else:
@@ -968,6 +1078,9 @@ def main() -> int:
                 if added:
                     alert_paused(added, len(paused), detail, args.dry_run)
         else:
+            # Load has softened: hand back exactly one queued process per gap, priority order.
+            if release_next_queued(paused, ram_now, cpu_now, args.dry_run) and not args.dry_run:
+                save_paused(paused)
             # A suppression above ("not pausing") sets over=False while the box is still at its
             # limit. Resuming into that is the pause/resume thrash that pins the box: the same
             # light processes come back, RAM climbs again, and nothing is ever really calm.
