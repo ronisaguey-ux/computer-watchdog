@@ -137,7 +137,7 @@ def wake_agent(text: str) -> None:
     if not pin.startswith("ses"):
         log(f"bad pin {pin!r} - skipped wake")
         return
-    code, out = run([OC2, "send", pin, text], timeout=120)
+    code, out = run([OC2, "send", text, "--session", pin], timeout=120)
     log(f"wake rc={code} {out[:160]}")
 
 
