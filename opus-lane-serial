@@ -49,14 +49,19 @@ lane_worktrees() {
   done
 }
 
+# A frozen build still has its processes on disk; only a *running* compilier means the lane is
+# building, otherwise a lane we froze ourselves looks busy forever and the slice never rotates.
 lane_building() {
-  local wts d comm cwd wt
+  local wts d comm cwd wt state rest
   wts=$(lane_worktrees "$1" | tr '\n' ':')
   [ -n "$wts" ] || return 1
   for d in /proc/[0-9]*; do
     [ -r "$d/comm" ] || continue
     read -r comm < "$d/comm" 2>/dev/null || continue
     case "$comm" in rustc|cargo|cc1|cc1plus|ld) ;; *) continue ;; esac
+    rest=$(cat "$d/stat" 2>/dev/null) || continue
+    state=$(echo "${rest#*) }" | cut -d' ' -f1)
+    case "$state" in T|t|Z) continue ;; esac
     cwd=$(readlink "$d/cwd" 2>/dev/null) || continue
     case ":$wts:" in *":$cwd:"*) return 0 ;; esac
   done
