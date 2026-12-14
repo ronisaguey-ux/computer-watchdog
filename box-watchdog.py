@@ -255,6 +255,12 @@ BROWSER_SKIP = re.compile(
     r"electron.*|chromedriver)$"
 )
 
+# A running compiler is never paused. SIGSTOP holds the whole RSS it already allocated and stops the
+# build dead, so it buys nothing; the queue already refuses to start new compilers while over the
+# line, which is where the memory is actually saved. A build lane is serialised in userspace
+# (opus-lane-serial), not by freezing rustc mid-link.
+COMPILER_SKIP = re.compile(r"^(rustc|cargo|sccache|cc|ld|ld\..*|cc1.*|gcc|g\+\+|clang.*|clang\+\+.*|claude)$")
+
 # Never hold the machinery that keeps the machine manageable: the wake/tele control plane, the
 # agent controllers, the guard scripts, and the shell wrappers agents run their own tool calls
 # through. Queueing those deadlocks the thing that would release the queue.
@@ -418,7 +424,7 @@ def candidates(protect: set[int]) -> list[dict]:
         if rss_kb < MIN_RSS or not cmdline:
             continue
         tier = tier_of(comm, cmdline)
-        if tier == 0:
+        if tier == 0 or COMPILER_SKIP.match(comm):
             continue
         out.append({
             "pid": pid,
