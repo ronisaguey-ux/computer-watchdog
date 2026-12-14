@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# opus-lane-serial — exactly one rust-graph build lane at a time.
+# opus-lane-serial — exactly one rust-graph build running at a time, time-sliced between lanes.
 #
-# The 2026-12-13 freeze was three Claude lanes each running `cargo test -j 2 --features
-# "deep parser"`: six rustc at ~1.7 GB, ~10 GB resident on a 15.7 GB box. Pausing rustc frees
-# nothing, so this does not touch compilers at all — it freezes the *lane* (its claude process),
-# which stops it from starting another build, and releases the frozen lanes in priority order as
-# soon as no build is running.
+# The 2026-12-13 freeze was three Claude lanes each running `cargo test -j 2 --features "deep
+# parser"`: six rustc at ~1.7 GB, ~10 GB resident on a 15.7 GB box. Pausing rustc frees nothing,
+# so the fix is to never let two builds run at once — not to freeze the lanes (they still need to
+# think) and not to kill builds (they lose work).
 #
-# Everything here is read straight out of /proc on purpose: the shell's grep is shimmed on this box
-# and a shimmed grep returning non-zero used to make "release" a no-op that logged every 15s.
+# It freezes *build* processes (cargo/rustc/cc1/ld) by their working directory, not by walking the
+# lane's process tree: a lane may launch a build through a detached script (`setsid runtests.sh`)
+# that is reparented to systemd, and a tree walk from the lane pid cannot see it. sccache is a
+# shared daemon and is never touched.
 #
 #   opus-lane-serial [--once] [--dry-run]
 set -uo pipefail
@@ -16,16 +17,20 @@ STATE=/home/roni-saguey/.local/state/opus-lane-serial
 LANESTATE=/tmp/opencode/opus-lane
 WORKTREES=/home/roni/Roni_workspace/projects/rust-graph/worktrees
 ORDER=${ORDER:-php,js,py}
+SLICE=${SLICE:-420}
 ONCE=0; DRY=0
 for a in "$@"; do
   case "$a" in
     --once) ONCE=1 ;;
     --dry-run) DRY=1 ;;
     --order=*) ORDER=${a#--order=} ;;
+    --slice=*) SLICE=${a#--slice=} ;;
   esac
 done
 mkdir -p "$STATE"
-STOPFILE=$STATE/stopped
+STOPFILE=$STATE/stopped          # build pids we froze
+CURSORFILE=$STATE/cursor
+SLICEFILE=$STATE/slice_start
 touch "$STOPFILE"
 
 log() { printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$*" >> "$STATE/serial.log"; }
@@ -40,109 +45,75 @@ lane_pid() {
   return 1
 }
 
-# Worktrees carry a round suffix (rg-opus-js-2, rg-opus-php-1, rg-opus-py-1), so a lane key
-# matches every worktree whose directory starts with rg-opus-<lang>.
-lane_worktrees() {
-  local wt
-  for wt in "$WORKTREES/rg-opus-$1"*; do
-    [ -d "$wt" ] && echo "$wt"
-  done
-}
+lane_worktrees() { local wt; for wt in "$WORKTREES/rg-opus-$1"*; do [ -d "$wt" ] && echo "$wt"; done; }
 
-# A frozen build still has its processes on disk; only a *running* compilier means the lane is
-# building, otherwise a lane we froze ourselves looks busy forever and the slice never rotates.
-lane_building() {
-  local wts d comm cwd wt state rest
+# Every build process whose cwd sits in one of this lane's worktrees.
+lane_build_pids() {
+  local wts d comm cwd
   wts=$(lane_worktrees "$1" | tr '\n' ':')
-  [ -n "$wts" ] || return 1
+  [ -n "$wts" ] || return 0
   for d in /proc/[0-9]*; do
     [ -r "$d/comm" ] || continue
     read -r comm < "$d/comm" 2>/dev/null || continue
-    case "$comm" in rustc|cargo|cc1|cc1plus|ld) ;; *) continue ;; esac
-    rest=$(cat "$d/stat" 2>/dev/null) || continue
+    case "$comm" in cargo|rustc|cc1|cc1plus|ld) ;; *) continue ;; esac
+    cwd=$(readlink "$d/cwd" 2>/dev/null) || continue
+    case ":$wts:" in *":$cwd:"*) echo "${d#/proc/}" ;; esac
+  done
+}
+
+# A lane is building only if one of its build processes is actually runnable (a frozen one is not).
+lane_building() {
+  local p state rest
+  for p in $(lane_build_pids "$1"); do
+    rest=$(cat "/proc/$p/stat" 2>/dev/null) || continue
     state=$(echo "${rest#*) }" | cut -d' ' -f1)
     case "$state" in T|t|Z) continue ;; esac
-    cwd=$(readlink "$d/cwd" 2>/dev/null) || continue
-    case ":$wts:" in *":$cwd:"*) return 0 ;; esac
+    return 0
   done
   return 1
 }
 
-lane_stopped() { [ "$(ps -o stat= -p "$1" 2>/dev/null | cut -c1)" = T ]; }
-
-drop_stopped_entry() {
-  local pid=$1 tmp=$STATE/stopped.tmp
-  awk -v p="$pid" '$1 != p' "$STOPFILE" > "$tmp" && mv "$tmp" "$STOPFILE"
-}
-
-# Every descendant of a pid, breadth-first out of a single ps snapshot. Freezing only the lane's
-# claude process is not enough: the cargo/rustc it already spawned keeps running (and keeps
-# allocating) as an orphan of a stopped parent, so the build tree is frozen/deferred as a set.
-tree_pids() {
-  local root=$1
-  ps -eo pid=,ppid= | awk -v root="$root" '
-    { parent[$1]=$2; kids[$2]=kids[$2] " " $1 }
-    END {
-      n=split(kids[root], q, " "); print root
-      for (i=1; i<=n; i++) {
-        print q[i]
-        m=split(kids[q[i]], r, " ")
-        for (j=1; j<=m; j++) q[++n]=r[j]
-      }
-    }'
-}
-
-freeze_tree() { local t; for t in $(tree_pids "$1"); do kill -STOP "$t" 2>/dev/null; done; }
-thaw_tree()   { local t; for t in $(tree_pids "$1"); do kill -CONT "$t" 2>/dev/null; done; }
-
-# Builds are time-sliced, not held forever: a lane that owns the only build for SLICE seconds gives
-# it up (its tree is frozen mid-build, resumable) and the next lane in ORDER is thawed. Without this
-# the first lane to compile starves the other two for as long as it keeps rebuilding.
-CURSORFILE=$STATE/cursor
-SLICEFILE=$STATE/slice_start
-SLICE=${SLICE:-420}
-
 lane_at() { echo "${ORDER//,/ }" | awk -v i="$1" '{print $i}'; }
-lane_index() {
-  echo "${ORDER//,/ }" | awk -v want="$1" '{for (i=1;i<=NF;i++) if ($i==want) {print i; exit}}'
-}
+lane_index() { echo "${ORDER//,/ }" | awk -v want="$1" '{for (i=1;i<=NF;i++) if ($i==want) {print i; exit}}'; }
 next_lane() {
-  local n total cur
+  local total cur
   total=$(echo "${ORDER//,/ }" | wc -w)
   cur=$(lane_index "$1"); [ -n "$cur" ] || cur=0
-  n=$(( cur % total + 1 ))
-  lane_at "$n"
+  lane_at $(( cur % total + 1 ))
 }
-
-set_cursor() { if [ "$DRY" = 1 ]; then log "DRY cursor=$1"; else echo "$1" > "$CURSORFILE"; date +%s > "$SLICEFILE"; fi; }
-cursor() { cat "$CURSORFILE" 2>/dev/null || echo "$(lane_at 1)"; }
+cursor() { cat "$CURSORFILE" 2>/dev/null || lane_at 1; }
 slice_age() { local s; s=$(cat "$SLICEFILE" 2>/dev/null) || { echo 0; return; }; echo $(( $(date +%s) - s )); }
+set_cursor() { if [ "$DRY" = 1 ]; then log "DRY cursor=$1"; else echo "$1" > "$CURSORFILE"; date +%s > "$SLICEFILE"; fi; }
+remember() { awk -v p="$1" '$1 != p' "$STOPFILE" > "$STOPFILE.tmp" && mv "$STOPFILE.tmp" "$STOPFILE"; }
+forget()   { awk -v p="$1" '$1 != p' "$STOPFILE" > "$STOPFILE.tmp" && mv "$STOPFILE.tmp" "$STOPFILE"; }
 
 freeze_lane() {  # freeze_lane <lang> <reason>
-  local p; p=$(lane_pid "$1") || return 1
-  if [ "$DRY" = 1 ]; then log "DRY freeze lane=$1 pid=$p tree ($2)"
-  else freeze_tree "$p" && log "freeze lane=$1 pid=$p tree ($2)"; fi
-  awk -v p="$p" '$1 != p' "$STOPFILE" > "$STOPFILE.tmp" && mv "$STOPFILE.tmp" "$STOPFILE"
-  echo "$p" >> "$STOPFILE"
+  local p ids=""
+  ids=$(lane_build_pids "$1")
+  [ -n "$ids" ] || return 1
+  for p in $ids; do
+    if [ "$DRY" = 1 ]; then log "DRY freeze build pid=$p lane=$1 ($2)"
+    else kill -STOP "$p" 2>/dev/null && log "freeze build pid=$p lane=$1 ($2)"; fi
+    remember "$p"; echo "$p" >> "$STOPFILE"
+  done
 }
 
 thaw_lane() {  # thaw_lane <lang>
-  local p; p=$(lane_pid "$1") || return 1
-  if [ "$DRY" = 1 ]; then log "DRY thaw lane=$1 pid=$p tree"
-  else thaw_tree "$p" && log "thaw lane=$1 pid=$p tree"; fi
-  drop_stopped_entry "$p"
+  local p ids=""
+  ids=$(lane_build_pids "$1")
+  for p in $ids; do
+    if [ "$DRY" = 1 ]; then log "DRY thaw build pid=$p lane=$1"
+    else kill -CONT "$p" 2>/dev/null && log "thaw build pid=$p lane=$1"; fi
+    forget "$p"
+  done
 }
 
 run_once() {
-  local active=() l p keep cur
-  for l in ${ORDER//,/ }; do
-    lane_building "$l" && active+=("$l")
-  done
+  local active=() l keep cur
+  for l in ${ORDER//,/ }; do lane_building "$l" && active+=("$l"); done
 
-  # Two or more lanes compiling: the one holding the cursor keeps it, the rest are frozen.
   if [ "${#active[@]}" -gt 1 ]; then
-    cur=$(cursor)
-    keep=${active[0]}
+    cur=$(cursor); keep=${active[0]}
     for l in "${active[@]}"; do [ "$l" = "$cur" ] && keep=$l; done
     for l in "${active[@]}"; do
       [ "$l" = "$keep" ] && continue
@@ -152,7 +123,6 @@ run_once() {
     return 0
   fi
 
-  # Exactly one lane compiling: rotate it out once its slice is spent.
   if [ "${#active[@]}" -eq 1 ]; then
     l=${active[0]}
     [ "$l" = "$(cursor)" ] || set_cursor "$l"
@@ -166,14 +136,24 @@ run_once() {
     return 0
   fi
 
-  # Nothing compiling anywhere: wake exactly one frozen lane, the cursor's, and start its slice.
+  # Nothing running: give the cursor lane its turn if it has frozen builds waiting.
   cur=$(cursor)
-  if [ -s "$STOPFILE" ]; then
-    p=$(lane_pid "$cur") || p=""
-    if [ -n "$p" ]; then set_cursor "$cur"; thaw_lane "$cur"; return 0; fi
+  if [ -n "$(lane_build_pids "$cur")" ]; then
+    set_cursor "$cur"; thaw_lane "$cur"
   fi
   return 0
 }
 
-if [ "$ONCE" = 1 ]; then run_once; exit 0; fi
-while :; do run_once; sleep 15; done
+# Sweep dead build pids out of the ledger.
+sweep() {
+  local p tmp=$STATE/stopped.tmp
+  : > "$tmp"
+  while read -r p; do
+    [ -n "${p:-}" ] || continue
+    kill -0 "$p" 2>/dev/null && echo "$p" >> "$tmp"
+  done < "$STOPFILE"
+  mv "$tmp" "$STOPFILE"
+}
+
+if [ "$ONCE" = 1 ]; then sweep; run_once; exit 0; fi
+while :; do sweep; run_once; sleep 15; done
